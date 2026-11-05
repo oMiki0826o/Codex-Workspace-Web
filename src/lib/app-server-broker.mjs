@@ -10,3 +10,6 @@ export class AppServerBroker {
  #release(slot){if(!slot.busy)return;slot.busy=false;this.#next(slot);}
  #next(slot){const waiter=slot.queue.shift();if(waiter)waiter.resolve();}
 }
+const key=Symbol.for('codex-webui.appServerBroker');
+export function getAppServerBroker(){return globalThis[key]||(globalThis[key]=new AppServerBroker());}
+export async function acquireReadonlyAppServer({provider='cloud',bin=process.env.CODEX_BIN||'codex'}={}){if(process.env.CODEX_APP_SERVER_BROKER==='false'){const client=new AppServerClient(bin);await client.connect();return {client,release:()=>client.close()};}return getAppServerBroker().acquire({provider,bin});}
