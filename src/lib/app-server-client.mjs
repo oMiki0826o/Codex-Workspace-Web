@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { StringDecoder } from 'node:string_decoder';
+import { registerOwnedProcess, closeOwnedProcess } from './process-registry.mjs';
 
 export class AppServerClient extends EventEmitter {
- #bin; #child=null; #nextId=1; #pending=new Map(); #decoder=new StringDecoder('utf8'); #buffer=''; #connecting=null;
+ #bin; #child=null; #nextId=1; #pending=new Map(); #decoder=new StringDecoder('utf8'); #buffer=''; #connecting=null;#ownedPid=null;
  constructor(bin=process.env.CODEX_BIN||'codex'){super();this.#bin=bin;}
  get connected(){return Boolean(this.#child&&!this.#child.killed);}
  async connect(){
@@ -15,11 +16,13 @@ export class AppServerClient extends EventEmitter {
   if(this.connected)return;
   const child=spawn(this.#bin,['app-server','--listen','stdio://'],{shell:false,stdio:['pipe','pipe','pipe'],env:process.env});
   this.#child=child;
+  this.#ownedPid=Number.isInteger(child.pid)?child.pid:null;if(this.#ownedPid)registerOwnedProcess({pid:this.#ownedPid,provider:this.#bin===process.env.CODEX_QWEN_BIN?'qwen':'cloud'});
   child.stdout.on('data',data=>this.#push(data));
   child.stderr.on('data',data=>this.emit('stderr',data.toString('utf8')));
   let terminated=false;
   const terminate=(reason,code=null,signal=null)=>{
    if(terminated)return;terminated=true;
+   if(this.#ownedPid)closeOwnedProcess(this.#ownedPid,{code,signal});this.#ownedPid=null;
    this.#child=null;
    for(const {reject} of this.#pending.values())reject(new Error(`Codex App Server ended (${reason})`));
    this.#pending.clear();

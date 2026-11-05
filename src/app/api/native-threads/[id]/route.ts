@@ -14,6 +14,6 @@ export async function GET(req:Request,{params}:{params:Promise<{id:string}>}){
   if(thread&&thread.items.length)return Response.json({thread,source:'app-server'},{headers:{'Cache-Control':'no-store'}});
  }catch{/* fallback with strict local workspace filter */}
  finally{await client.close();}
- const thread=getNativeSessionSync(workspace).read(id);
+ const cursor=Number(new URL(req.url).searchParams.get('cursor')||'0');const thread=getNativeSessionSync(workspace).read(id,{cursor:Number.isSafeInteger(cursor)&&cursor>=0?cursor:0});
  return thread?Response.json({thread,source:'legacy-jsonl'},{headers:{'Cache-Control':'no-store'}}):error('找不到工作區原生對話',404);
 }

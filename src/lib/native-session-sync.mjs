@@ -8,7 +8,7 @@ export class NativeSessionSync extends EventEmitter {
  #workspace;#sessionsDir;#watcher=null;#poller=null;#debounce=null;#sessions=null;#snapshot=new Map();#watch;
  constructor({workspace,sessionsDir=process.env.CODEX_SESSIONS_DIR||join(homedir(),'.codex','sessions'),watcher=watch,pollMs=Number(process.env.CODEX_NATIVE_FALLBACK_POLL_MS||30000)}){super();this.#workspace=workspace;this.#sessionsDir=sessionsDir;this.#watch=watcher;this.pollMs=Number.isFinite(pollMs)&&pollMs>0?pollMs:30000;}
  list(){if(!this.#sessions)this.#sessions=listWorkspaceSessions({workspace:this.#workspace,sessionsDir:this.#sessionsDir});this.#snapshot=this.#fingerprint();return this.#sessions;}
- read(id){return readNativeSession({sessionId:id,workspace:this.#workspace,sessionsDir:this.#sessionsDir,session:this.list().find(session=>session.id===id)});}
+ read(id,options={}){return readNativeSession({sessionId:id,workspace:this.#workspace,sessionsDir:this.#sessionsDir,session:this.list().find(session=>session.id===id),...options});}
  start(){if(this.#watcher||this.#poller)return;this.#snapshot=this.#fingerprint();try{this.#watcher=this.#watch(this.#sessionsDir,{recursive:true},()=>this.#schedule());}catch{}this.#poller=setInterval(()=>this.#changed(),this.pollMs);this.#poller.unref();}
  stop(){this.#watcher?.close();this.#watcher=null;if(this.#poller)clearInterval(this.#poller);this.#poller=null;if(this.#debounce)clearTimeout(this.#debounce);this.#debounce=null;}
  #schedule(){if(this.#debounce)return;this.#debounce=setTimeout(()=>{this.#debounce=null;this.#changed();},350);this.#debounce.unref();}
