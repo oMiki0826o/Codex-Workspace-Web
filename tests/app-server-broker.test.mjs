@@ -11,3 +11,7 @@ test('broker initializes once, serializes a provider, and isolates providers',as
 test('broker rejects a bounded queue and release is idempotent',async()=>{
  const broker=new AppServerBroker({maxPending:1,factory:()=>({async connect(){},async close(){}})});const first=await broker.acquire({provider:'cloud'});const queued=broker.acquire({provider:'cloud'});await assert.rejects(broker.acquire({provider:'cloud'}),/queue is full/);first.release();first.release();(await queued).release();await broker.shutdown();
 });
+
+test('broker reclaims only its released idle client',async()=>{
+ let closed=0;const broker=new AppServerBroker({idleMs:10,factory:()=>({async connect(){},async close(){closed++;}})});const lease=await broker.acquire({provider:'cloud'});lease.release();await new Promise(resolve=>setTimeout(resolve,30));assert.equal(closed,1);await broker.shutdown();assert.equal(closed,1);
+});
