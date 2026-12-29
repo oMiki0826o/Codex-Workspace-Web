@@ -1,3 +1,4 @@
+import {normalizeMcpServer} from '@/lib/mcp-directory.mjs';
 import {acquireReadonlyAppServer} from '@/lib/app-server-broker.mjs';
 import {guard} from '@/lib/http.mjs';
 export const runtime='nodejs';
@@ -12,7 +13,7 @@ export async function GET(req:Request){
    if(typeof next!=='string'||!next||seen.has(next))break;
    seen.add(next);cursor=next;
   }
-  const items=servers.map(server=>({name:server.name||server.serverName,status:server.status,tools:Array.isArray(server.tools)?server.tools.map((tool:Record<string,unknown>)=>({name:tool.name,description:tool.description})):[]}));
+  const items=servers.map(normalizeMcpServer);
   return Response.json({supported:true,items});}
  catch{return Response.json({supported:false,items:[],message:'這個 Codex App Server 未提供 MCP 狀態。'});}
  finally{await lease.release();}

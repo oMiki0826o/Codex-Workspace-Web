@@ -6,3 +6,9 @@ test('geometry only, no private prompt contents',()=>{
  assert.equal(JSON.stringify(obj).includes('a private prompt'),false);
  assert.equal(obj.visualHeight,416);
 });
+
+test('settings omit the mobile layout report',async()=>{
+ const {readFileSync}=await import('node:fs');
+ const source=readFileSync(new URL('../src/components/Workspace.tsx',import.meta.url),'utf8');
+ assert.doesNotMatch(source,/檢查手機版面|mobileLayoutReport|layoutReport/);
+});

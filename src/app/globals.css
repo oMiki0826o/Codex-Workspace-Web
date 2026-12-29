@@ -1719,7 +1719,7 @@ body {
   color: var(--muted2);
   font-size: 11px;
 }
-.example-prompts span {
+.example-prompts button {
   border: 1px solid var(--border);
   padding: 7px 11px;
   background: var(--surface);
@@ -1727,7 +1727,7 @@ body {
   cursor: pointer;
   color: var(--muted);
 }
-.example-prompts span:hover {
+.example-prompts button:hover {
   border-color: var(--accent);
   color: var(--text);
 }
@@ -2129,7 +2129,7 @@ body.drawer-active {overflow:hidden;touch-action:none;}
  .composer {max-width:100%;border-radius:22px;}
  .composer-actions {padding-right:0;flex-wrap:wrap;gap:7px;}
  .composer .chip {max-width:44%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
- .sidebar {top:0!important;bottom:0!important;padding-top:max(66px,env(safe-area-inset-top))!important;max-height:100dvh;}
+ .sidebar {top:0!important;bottom:0!important;padding-top:max(12px,env(safe-area-inset-top,0px))!important;max-height:100dvh;}
  .scrim.active {inset:0!important;}
  .modal {max-height:85dvh;overflow-y:auto;}
  .right.open {max-width:100vw;}

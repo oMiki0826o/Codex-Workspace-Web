@@ -41,5 +41,7 @@ test('approval dock is outside scrollable chat and immediately above composer',(
  assert.match(dock,/collectPendingApprovals\(jobs,events\)/);
  assert.match(dock,/aria-busy=\{busy\}/);
  assert.match(css,/\.v2-approval-dock\{[^}]*flex:0 0 auto/);
- assert.match(css,/\.v2-approval-dock[^\n]*overflow-y:auto/);
+ assert.match(css,/\.v2-approval-body[^\n]*overflow-y:auto/);
+ assert.match(css,/\.v2-approval-details pre[^\n]*overflow:visible/);
+ assert.match(dock,/className="v2-approval-body"[\s\S]*<details[\s\S]*<\/div>\s*<div className="v2-approval-dock-actions"/);
 });

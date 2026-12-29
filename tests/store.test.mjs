@@ -46,3 +46,33 @@ test('cursor history reads accept an extra row to detect more results',()=>{
   store.close();
  }finally{rmSync(root,{recursive:true,force:true});}
 });
+
+test('text bursts share a write, with boundaries before approvals and job completion',async()=>{
+ const store=createStore(':memory:');
+ const p=store.addProject('Example','/project');
+ const job=store.addJob(store.addThread(p.id).id,'test','key');
+ const send=(itemId='m')=>store.streamDelta(job.id,'item.delta',{itemId,delta:'文'});
+ for(let i=0;i<5982;i++)send();
+ store.event(job.id,'approval.request',{requestId:'a'});
+ send();send('other');
+ await new Promise(resolve=>setTimeout(resolve,110));
+ assert.equal(store.getEvents(job.id).length,4);
+ send();store.finishJob(job.id,'completed');
+ const events=store.getEvents(job.id);
+ assert.equal(events[0].payload.delta,'文'.repeat(5982));
+ assert.equal(events[1].type,'approval.request');
+ assert.deepEqual(events.slice(2).map(e=>e.payload.itemId),['m','other','m']);
+ store.close();
+});
+test('turn ID lookup returns only the requested thread and first start',t=>{
+ const root=mkdtempSync(join(tmpdir(),'webui-turns-'));
+ const db=createStore(join(root,'test.db'));
+ t.after(()=>{db.close();rmSync(root,{recursive:true,force:true});});
+ const project=db.addProject('Sample','/path/sample');
+ const thread=db.addThread(project.id);
+ const job=db.addJob(thread.id,'test','req');
+ db.event(job.id,'turn.started',{turn_id:'first'});
+ db.event(job.id,'turn.started',{turn_id:'second'});
+ assert.deepEqual(db.turnIds(thread.id),{[job.id]:'first'});
+ assert.deepEqual(db.turnIds(db.addThread(project.id).id),{});
+});

@@ -18,3 +18,5 @@ export function readNativeSession({sessionId,workspace,sessionsDir,session=null,
  const rows=records(session.path);const usage=rows.filter(row=>row.type==='event_msg'&&row.payload?.type==='token_count'&&row.payload?.info?.total_token_usage).at(-1)?.payload?.info?.total_token_usage||rows.filter(row=>row.type==='token_usage_record').at(-1)?.payload?.thread_token_usage||null;const items=rows.map(item).filter(Boolean);const start=Math.max(0,Number.isSafeInteger(cursor)?cursor:0);const page=items.slice(start,start+Math.min(Math.max(limit,1),500));const nextCursor=start+page.length<items.length?start+page.length:null;
  return {...session,items:page,usage,nextCursor};
 }
+
+export function forgetSession(path){parsedCache.delete(path);}

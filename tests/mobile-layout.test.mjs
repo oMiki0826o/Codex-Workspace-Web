@@ -20,3 +20,10 @@ test('single mobile flex shell holds normal-flow composer above keyboard',()=>{
 test('service worker bypasses stale navigation cache',()=>{
  const sw=read('public/sw.js');assert.match(sw,/skipWaiting\(\)/);assert.match(sw,/request\.mode === 'navigate'/);
 });
+
+test('search uses the merged sidebar and blank drafts have a start screen',()=>{
+ assert.match(src,/sidebarThreads\.filter\(item=>item\.title/);
+ assert.match(src,/item\.codexThreadId&&thread\?\.codexThreadId===item\.codexThreadId/);
+ assert.match(src,/timeline\.length>0\|\|syncFailed/);
+ assert.match(css,/\.modal \.search-input:focus-within/);
+});

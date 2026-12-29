@@ -1,30 +1,94 @@
 'use client';
-import React, {useCallback,useEffect,useMemo,useRef,useState,useSyncExternalStore} from 'react';
-import { Plus, FolderClosed, PanelLeft, PanelRight, Settings2, Search, Bot, CircleCheck, CircleAlert, AlertCircle, LoaderCircle, Send, Square, ChevronRight, ChevronDown, GitBranch, FileCode2, TerminalSquare, X, LockKeyhole, ShieldCheck, RefreshCw, FolderGit2, Command, Code2 } from 'lucide-react';
+import {rememberModel, restoreModel, rememberEffort, restoreEffort} from './modelPreference';
+import React, {useCallback,useEffect,useLayoutEffect,useMemo,useRef,useState,useSyncExternalStore} from 'react';
+import { Ellipsis, Pencil, Trash2, ChevronLeft, Check, Plus, FolderClosed, PanelLeft, PanelRight, Settings2, Search, Bot, CircleCheck, CircleAlert, AlertCircle, LoaderCircle, ArrowUp, Square, ChevronRight, ChevronDown, GitBranch, FileCode2, TerminalSquare, X, LockKeyhole, ShieldCheck, RefreshCw, FolderGit2, Code2 } from 'lucide-react';
 import type {Project,ThreadSummary,Thread,Job,EventRecord,FileNode,NativeThread,CodexStatus} from './types';
-import MessageStream from './MessageStream';
+import {appendEvents,eventState,receiveBatch} from './streamEvents';
+import {useForeground} from './useForeground';
+import ScrollJumps from './ScrollJumps';
+import {atChatBottom,pauseMomentum,scrollToLatest} from './chatScroll';
+import {conversationTimeline, jobsWithLiveStatus} from './conversationTimeline';
+import ConversationMessages from './MessageStream';
 import ApprovalDock from './ApprovalDock';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import { computeKeyboardViewport } from '@/lib/viewport-geometry.mjs';
-import { getSwipeAction } from '@/lib/mobile-swipe.mjs';
+import { bindSettingsPull, getSwipeAction } from '@/lib/mobile-swipe.mjs';
 import { viewportSample } from '@/lib/viewport-diagnostics.mjs';
 
+type SidebarItem={key:string;threadId:string|null;codexThreadId:string|null;title:string;updatedAt:string};
+const MessageStream=React.memo(ConversationMessages);
+
 async function api<T>(path:string,init?:RequestInit):Promise<T>{
- const response=await fetch(path,{cache:'no-store',...init,headers:{...(init?.body?{'Content-Type':'application/json'}:{}),...init?.headers}});
- const body=await response.json().catch(()=>({}));if(!response.ok)throw new Error(body.error||`HTTP ${response.status}`);return body as T;
+ const controller=new AbortController();
+ const abort=()=>controller.abort();
+ if(init?.signal?.aborted)abort();
+ init?.signal?.addEventListener('abort',abort);
+ const timer=window.setTimeout(abort,30000);
+ try{
+ const response=await fetch(path,{cache:'no-store',...init,signal:controller.signal,headers:{...(init?.body?{'Content-Type':'application/json'}:{}),...init?.headers}});
+ const body=await response.json();if(!response.ok)throw new Error(body.error||`HTTP ${response.status}`);return body as T;
+ }catch(error){
+  if(controller.signal.aborted&&!init?.signal?.aborted)throw Error('連線逾時，請確認操作結果後再試');
+  throw error;
+ }finally{window.clearTimeout(timer);init?.signal?.removeEventListener('abort',abort);}
+}
+const historyPage=30;
+async function readConversation(id:string,signal:AbortSignal,limit:number){
+ const url='/api/native-threads/'+encodeURIComponent(id);
+ const {thread}=await api<{thread:NativeThread}>(url+'?recent='+limit,{signal});
+ if(thread.id!==id)throw new Error('對話識別碼不符');
+ let cursor=thread.nextCursor;
+ while(cursor!=null && cursor>0){
+  const page=await api<{thread:NativeThread}>(url+'?cursor='+cursor,{signal});
+  if(page.thread.id!==id)throw new Error('對話識別碼不符');
+  thread.items.push(...page.thread.items);
+  const next=page.thread.nextCursor;
+  if(next!=null && next<=cursor)throw new Error('無法繼續讀取對話');
+  cursor=next;
+ }
+ return thread;
 }
 const post=(path:string,data:unknown)=>api<Record<string,unknown>>(path,{method:'POST',body:JSON.stringify(data)});
+function quotaResetTime(value:number|null){
+ if(!value||!Number.isFinite(value)||value<0)return '未提供';
+ const date=new Date(value<1e12?value*1000:value);
+ if(!Number.isFinite(date.getTime()))return '未提供';
+ return date.toLocaleString('zh-TW',{month:'numeric',day:'numeric',weekday:'short',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+}
+
 const subscribeDebugFlag=()=>()=>{};
 const getDebugFlag=()=>new URLSearchParams(window.location.search).has('viewportDebug');
 const finishStates=['completed','failed','cancelled','interrupted'];
 
-function FileList({files,depth=0}:{files:FileNode[],depth?:number}){return <div className="file-tree">{files.map((file,index)=><FileRow file={file} depth={depth} key={index}/>)}</div>}
-function FileRow({file,depth}:{file:FileNode,depth:number}){const [open,setOpen]=useState(depth<2);return <div>
- <button className="file-row" type="button" style={{paddingLeft:10+depth*16}} onClick={()=>file.type==='directory'&&setOpen(!open)}>
- {file.type==='directory'?open?<ChevronDown size={13}/>:<ChevronRight size={13}/>:<span className="file-chevron"/>}
- {file.type==='directory'?<FolderClosed size={15} className="folder-glyph"/>:<FileCode2 size={14} className="file-glyph"/>}<span>{file.name}</span>
- </button>{file.type==='directory'&&open&&file.children&&<FileList files={file.children} depth={depth+1}/>}</div>}
+type FileTreeProps={projectId:string;folder:string;onInsert:(path:string)=>void};
+function FileList({files,...props}:FileTreeProps&{files:FileNode[]}){
+ return <div className="file-tree">{files.map(file=><FileRow {...props} file={file} key={file.name}/>)}</div>;
+}
+function FileRow({file,projectId,folder,onInsert}:FileTreeProps&{file:FileNode}){
+ const [open,setOpen]=useState(false);
+ const [children,setChildren]=useState<FileNode[]|null>(null);
+ const [failed,setFailed]=useState(false);
+ const path=folder?folder+'/'+file.name:file.name;
+ const directory=file.type==='directory';
+ async function activate(){
+  if(!directory){onInsert(path);return;}
+  if(open&&!failed){setOpen(false);return;}
+  setOpen(true);setFailed(false);
+  if(children)return;
+  try{
+   const data=await api<{files:FileNode[]}>('/api/projects/'+projectId+'/inspect?folder='+encodeURIComponent(path));
+   setChildren(data.files);
+  }catch{setFailed(true);}
+ }
+ return <div>
+  <button className="file-row" type="button" title={directory?path:'插入路徑 '+path}
+   aria-expanded={directory?open:undefined} style={{paddingLeft:10+Math.min(path.split('/').length-1,6)*12}} onClick={()=>void activate()}>
+   {directory?open?<ChevronDown size={13}/>:<ChevronRight size={13}/>:<span className="file-chevron"/>}
+   {directory?<FolderClosed size={15} className="folder-glyph"/>:<FileCode2 size={14} className="file-glyph"/>}<span>{file.name}</span>
+  </button>
+  {directory&&open&&(children?.length?<FileList projectId={projectId} folder={path} files={children} onInsert={onInsert}/>:
+   <p className="file-hint">{failed?'讀取失敗，點資料夾重試':children?'沒有可顯示的檔案':'載入中…'}</p>)}
+ </div>;
+}
 
 const record=(value:unknown):Record<string,unknown>=>value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:{};
 const label=(value:unknown):string=>typeof value==='string'?value:'';
@@ -32,36 +96,159 @@ function SkillDirectory({items,onUse}:{items:unknown[],onUse:(name:string)=>void
  return <div className="v2-directory">{items.map((item,i)=>{const row=record(item);const name=label(row.name);
   return <div className="v2-directory-card" key={name||i}><div className="v2-directory-heading"><strong>{name||'未命名 Skill'}</strong><span>{row.enabled===false?'已停用':'可用'}</span></div>
   <p>{label(row.description)||'這個 Skill 未提供描述。'}</p>
-  <button type="button" className="outline-btn" disabled={!name||row.enabled===false} onClick={()=>onUse(name)}>在對話中使用</button></div>;})}</div>;
+  <button type="button" className="outline-btn" disabled={!name||row.enabled===false} onClick={()=>onUse(name)}>插入訊息</button></div>;})}<ScrollJumps front="dialog" inline/></div>;
 }
 function McpDirectory({items}:{items:unknown[]}){
  return <div className="v2-directory">{items.map((item,i)=>{const row=record(item);const name=label(row.name);const tools=Array.isArray(row.tools)?row.tools:[];
-  return <section className="v2-directory-card" key={name||i}><div className="v2-directory-heading"><strong>{name||'未命名伺服器'}</strong><span>{label(row.status)||'狀態未知'}</span></div>
-  <small>{tools.length} 項已公開工具</small>{tools.map((tool,j)=>{const t=record(tool);return <details key={j}><summary>{label(t.name)||'工具'}</summary><p>{label(t.description)||'沒有描述'}</p></details>})}</section>;})}</div>;
+  return <details className="v2-directory-card mcp-server" key={name||i}><summary><div className="v2-directory-heading"><strong>{name||'未命名伺服器'}</strong><span>{label(row.status)||'狀態未知'}</span></div>
+  <small>{tools.length} 項工具</small></summary>{tools.map((tool,j)=>{const t=record(tool);return <details key={j}><summary>{label(t.name)||'工具'}</summary><p>{label(t.description)||'沒有描述'}</p></details>})}</details>;})}<ScrollJumps front="dialog" inline/></div>;
+}
+
+// Keep the outgoing panel mounted for its exit, without delaying close actions.
+function usePanelContent<T>(active:T|null){
+ const [last,setLast]=useState(active);
+ if(active!==null && active!==last)setLast(active);
+ useEffect(()=>{
+  if(active!==null || last===null)return;
+  // Fallback for disabled or cancelled animations.
+  const timer=window.setTimeout(()=>setLast(null),
+   window.matchMedia('(prefers-reduced-motion: reduce)').matches?0:2500);
+  return ()=>window.clearTimeout(timer);
+ },[active,last]);
+ function onExit(event:React.AnimationEvent){
+  if(active===null && event.animationName==='panel-exit')setLast(null);
+ }
+ return [active??last,onExit] as const;
 }
 
 export default function Workspace(){
+ const {phase,generation}=useForeground();
+ const ready=phase==='ready';
  const [auth,setAuth]=useState<'checking'|'login'|'ready'>('checking');const [configured,setConfigured]=useState(true);
  const [password,setPassword]=useState('');const [loginBusy,setLoginBusy]=useState(false);
- const [projects,setProjects]=useState<Project[]>([]);const [project,setProject]=useState<Project|null>(null);
+ const [project,setProject]=useState<Project|null>(null);
  const [threads,setThreads]=useState<ThreadSummary[]>([]);const [thread,setThread]=useState<Thread|null>(null);
- const [events,setEvents]=useState<Record<string,EventRecord[]>>({});
- const [native,setNative]=useState<NativeThread|null>(null);const [nativeThreads,setNativeThreads]=useState<{id:string;title:string;updatedAt:string}[]>([]);const [codexStatus,setCodexStatus]=useState<CodexStatus|null>(null);
- const [files,setFiles]=useState<FileNode[]>([]);const [git,setGit]=useState({status:'',diff:''});
+ const [{events,layout},setEvents]=useState(()=>eventState());
+ const [syncFailed,setSyncFailed]=useState(false);
+ const [native,setNative]=useState<NativeThread|null>(null);const [nativeThreads,setNativeThreads]=useState<{id:string;title:string;name?:string|null;updatedAt:string}[]>([]);const [codexStatus,setCodexStatus]=useState<CodexStatus|null>(null);
+ const [inspection,setInspection]=useState<{files:FileNode[];status:string;diff:string;gitError?:string;revision?:number}|null>(null);
+ const [inspecting,setInspecting]=useState(false);
+ const [inspectError,setInspectError]=useState('');
+ const [directoryQuery,setDirectoryQuery]=useState('');
+ const [quota,setQuota]=useState<{windows:CodexStatus['usageWindows'];time:string}|null>(null);
+ const [quotaState,setQuotaState]=useState<'idle'|'loading'|'error'>('idle');
+ async function refreshQuota(){
+  if(quotaState==='loading')return;
+  setQuotaState('loading');
+  try{
+   const status=await api<CodexStatus>('/api/codex/status',{cache:'no-store',signal:AbortSignal.timeout(20000)});
+   if(!status.usageWindows.length)throw Error('No usage data');
+   setQuota({windows:status.usageWindows,time:new Date().toLocaleString('zh-TW',{hour12:false})});
+   setQuotaState('idle');
+  }catch{setQuotaState('error');}
+ }
+ const [checkingHealth,setCheckingHealth]=useState(false);
+ const inspectionId=useRef(0);
  const [rightTab,setRightTab]=useState<'files'|'changes'|'output'>('files');
+ const [desktopCollapsed,setDesktopCollapsed]=useState(false);
  const [sidebarOpen,setSidebarOpen]=useState(false);const [rightOpen,setRightOpen]=useState(false);
- const [modal,setModal]=useState<'settings'|'project'|'search'|'model'|'sandbox'|'skills'|'mcp'|null>(null);const [path,setPath]=useState('');const [projectName,setProjectName]=useState('');
+ // Native scroll snap owns the swipe. Reset only the previous row's
+ // horizontal offset so the conversation list keeps its vertical position.
+ const swipedRow=useRef<HTMLDivElement|null>(null);
+ // Scroll events emitted by a closing row must not close the newly opened one.
+ const closingRows=useRef(new Set<HTMLDivElement>());
+ const closeSwipedRow=useCallback((animate=false)=>{
+  const row=swipedRow.current;
+  if(!row)return;
+  swipedRow.current=null;
+  if(!row.isConnected||row.scrollLeft<=0)return;
+  const smooth=animate&&!window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if(smooth)closingRows.current.add(row);
+  row.scrollTo({left:0,behavior:smooth?'smooth':'instant'});
+ },[]);
+ useEffect(()=>{
+  closeSwipedRow();
+  for(const row of closingRows.current)row.scrollTo({left:0,behavior:'instant'});
+  closingRows.current.clear();
+ },[sidebarOpen,desktopCollapsed,closeSwipedRow]);
+ function onThreadScroll(event:React.UIEvent<HTMLDivElement>){
+  const row=event.currentTarget;
+  if(row.scrollLeft<=0){
+   closingRows.current.delete(row);
+   if(swipedRow.current===row)swipedRow.current=null;
+   return;
+  }
+  if(swipedRow.current===row||closingRows.current.has(row))return;
+  closeSwipedRow(true);
+  swipedRow.current=row;
+ }
+ const [activeModal,setModal]=useState<'actions'|'rename'|'delete'|'settings'|'settings-model'|'search'|'model'|'sandbox'|'skills'|'mcp'|null>(null);
+ const [targetThread,setTargetThread]=useState<SidebarItem|null>(null);
+ const [changing,setChanging]=useState(false);
+ const [actionError,setActionError]=useState('');
+ const closeModal=useCallback(()=>{
+  if(changing)return;
+  setModal(current=>current==='settings-model'?'settings':null);
+ },[changing]);
+ const dialogPanel=useRef<HTMLDivElement>(null);
+ useEffect(()=>{
+  if((activeModal==='settings'||activeModal==='settings-model'||activeModal==='model')&&dialogPanel.current)return bindSettingsPull(dialogPanel.current,closeModal);
+ },[activeModal,closeModal]);
+ const [modal,onModalExit]=usePanelContent(activeModal==='settings-model'?'model':activeModal);
+ const [showRight,onRightExit]=usePanelContent(rightOpen?true:null);
  const [modelPickerStep,setModelPickerStep]=useState<'model'|'effort'>('model');
+ const settingsScroll=useRef(0);
+ function openSettingsModel(){
+  const panel=dialogPanel.current;
+  if(panel){
+   settingsScroll.current=panel.scrollTop;
+   panel.style.setProperty('--settings-height',panel.getBoundingClientRect().height+'px');
+  }
+  setModelPickerStep('model');
+  setModal('settings-model');
+ }
+ // A nested selection changes the page inside the existing sheet, never its backdrop.
+ const page=modal==='model'?modelPickerStep:modal;
+ const previousPage=useRef<typeof page>(null);
+ useLayoutEffect(()=>{
+  const from=previousPage.current;
+  previousPage.current=page;
+  const panel=dialogPanel.current;
+  if(!panel||!from||!page||from===page)return;
+  // A completed drag can return to another page without unmounting the sheet.
+  panel.removeAttribute("data-pulling");
+  panel.style.removeProperty("translate");
+  panel.scrollTop=page==='settings'?settingsScroll.current:0;
+  if(window.matchMedia('(prefers-reduced-motion: reduce)').matches)return;
+  const body=panel.querySelector(':scope > .quick-options, :scope > .settings-content, :scope > .thread-edit');
+  const back=page==='settings'||from==='effort';
+  const animation=body?.animate?.([
+   {opacity:0.45,transform:'translateX('+(back?-12:12)+'px)'},
+   {opacity:1,transform:'translateX(0)'}
+  ],{duration:165,easing:'ease-out'});
+  return ()=>animation?.cancel();
+ },[page]);
  const [search,setSearch]=useState('');const [prompt,setPrompt]=useState('');const [sandbox,setSandbox]=useState('workspace-write');const [model,setModel]=useState('');const [effort,setEffort]=useState('');
  const [connected,setConnected]=useState(false);const [version,setVersion]=useState('');
  const [loading,setLoading]=useState(false);const [submitting,setSubmitting]=useState(false);const [error,setError]=useState('');
  const [historyTruncated,setHistoryTruncated]=useState(false);
  const [skillData,setSkillData]=useState<{supported:boolean;items:unknown[];message?:string}|null>(null);
  const [mcpData,setMcpData]=useState<{supported:boolean;items:unknown[];message?:string}|null>(null);
+ const focusSearch=useCallback((input:HTMLInputElement|null)=>{input?.focus({preventScroll:true});},[]);
  const viewportDebug=useSyncExternalStore(subscribeDebugFlag,getDebugFlag,()=>false);
  const chatScrollRef=useRef<HTMLDivElement>(null);
  const closeToBottom=useRef(true);
+ const updateScrollPosition=useCallback(()=>{
+  const chat=chatScrollRef.current;
+  if(chat)closeToBottom.current=atChatBottom(chat);
+ },[]);
+ const threadIdRef=useRef<string|null>(null);
  const selection=useRef(0);
+ const [visibleTurns,setVisibleTurns]=useState(historyPage);
+ const historyLimit=useRef(historyPage);
+ const anchor=useRef<{node:Element;top:number}|null>(null);
+ const historyRequest=useRef<AbortController|null>(null);
+ useEffect(()=>()=>historyRequest.current?.abort(),[]);
  const gestureStart=useRef<{x:number;y:number;t:number;width:number;protectedTarget:boolean}|null>(null);
  const handleSwipeStart=(e:React.TouchEvent<HTMLElement>)=>{
   if(e.touches.length!==1 || window.innerWidth>767 || sidebarOpen || modal || rightOpen){gestureStart.current=null;return;}
@@ -77,19 +264,21 @@ export default function Workspace(){
   const action=getSwipeAction({startX:start.x,startY:start.y,endX:touch.clientX,endY:touch.clientY,
    elapsedMs:Date.now()-start.t,width:start.width,protectedTarget:start.protectedTarget});
   if(action==='conversations'){setSidebarOpen(true);setRightOpen(false);}
-  if(action==='settings'){setModal('settings');setSidebarOpen(false);}
  };
  useEffect(()=>{void api<{authenticated:boolean,configured:boolean}>('/api/auth').then(x=>{setConfigured(x.configured);setAuth(x.authenticated?'ready':'login');}).catch(()=>setAuth('login'));},[]);
  useEffect(()=>{document.documentElement.dataset.theme='dark';try{localStorage.removeItem('codex-web-theme')}catch{/* Safari private mode */}},[]);
  // iOS Safari moves the visual viewport when the keyboard opens.
- // Only .app is fixed; all its children, including the composer, remain
- // in a single flex layout. offsetTop is measured in fixed layout coordinates.
+ // Keep the shell aligned during dismissal, even if iOS misses its last resize.
  useEffect(()=>{
   const root=document.documentElement;
   const viewport=window.visualViewport;
 
   let frame=0;
   let timers:ReturnType<typeof setTimeout>[]=[];
+  let wasOpen=false;
+  let blurSettled=false;
+  let settleChat=false;
+  let dismissal:number|undefined;
   let baseline=Math.max(window.innerHeight,viewport?.height||0);
   const sync=()=>{
    cancelAnimationFrame(frame);
@@ -99,13 +288,27 @@ export default function Workspace(){
     const vheight=viewport?.height||window.innerHeight;
     if(!focused)baseline=Math.max(baseline,vheight,window.innerHeight);
     const state=computeKeyboardViewport({visualHeight:vheight,layoutHeight:window.innerHeight,
-     baselineHeight:baseline,focused,scale:viewport?.scale||1,offsetTop:viewport?.offsetTop||0});
+     baselineHeight:baseline,focused,wasOpen,blurSettled,scale:viewport?.scale||1,offsetTop:viewport?.offsetTop||0});
+    wasOpen=state.keyboardOpen;
     root.dataset.keyboardOpen=String(state.keyboardOpen);
     root.style.setProperty('--chat-visible-height',state.height);
     root.style.setProperty('--v2-height',state.height);
     root.style.setProperty('--chat-viewport-top',state.top);
     root.style.setProperty('--chat-safe-bottom',state.keyboardOpen?'0px':'env(safe-area-inset-bottom,0px)');
     root.style.setProperty('--v2-bottom',state.keyboardOpen?'0px':'env(safe-area-inset-bottom,0px)');
+    // Only undo a document pan. Chat and results have their own scroll positions.
+    if(!focused&&blurSettled&&window.scrollY!==0&&(viewport?.scale??1)===1){
+     window.scrollTo({top:0,behavior:'instant'});
+    }
+    if(settleChat){
+     settleChat=false;
+     const chat=chatScrollRef.current;
+     if(chat&&!focused&&!state.keyboardOpen&&closeToBottom.current&&atChatBottom(chat)){
+      // Refresh the iOS scroll layer after the keyboard changes the scroll range.
+      const restore=pauseMomentum(chat);
+      try{scrollToLatest(chat);}finally{restore();}
+     }
+    }
     if(new URLSearchParams(location.search).has('viewportDebug')){
      const app=document.querySelector('.app')?.getBoundingClientRect();
      const composerRect=document.querySelector('.composer-wrap')?.getBoundingClientRect();
@@ -123,22 +326,38 @@ export default function Workspace(){
    });
   };
   const resync=()=>{sync();timers.forEach(clearTimeout);timers=[setTimeout(sync,70),setTimeout(sync,220),setTimeout(sync,450)];};
-  const orient=()=>{baseline=0;resync();};
+  // Unlike the resize debounce, this deadline cannot be extended by stale
+  // visualViewport notifications. Refocusing cancels the dismissal.
+  const focusIn=(event:FocusEvent)=>{
+   if(!(event.target instanceof HTMLElement)||!event.target.matches('input,textarea,[contenteditable="true"]'))return;
+   window.clearTimeout(dismissal);
+   blurSettled=false;
+   settleChat=false;
+   resync();
+  };
+  const focusOut=(event:FocusEvent)=>{
+   resync();
+   if(!(event.target instanceof HTMLElement)||!event.target.matches('input,textarea,[contenteditable="true"]'))return;
+   window.clearTimeout(dismissal);
+   const fromPrompt=event.target.id==="prompt"&&wasOpen;
+   dismissal=window.setTimeout(()=>{blurSettled=true;settleChat=fromPrompt;resync();},550);
+  };
+  const orient=()=>{wasOpen=false;baseline=0;resync();};
   resync();
   viewport?.addEventListener('resize',resync);
   viewport?.addEventListener('scroll',resync);
   window.addEventListener('resize',resync);
   window.addEventListener('orientationchange',orient);
-  document.addEventListener('focusin',resync);
-  document.addEventListener('focusout',resync);
-  const onShow=()=>resync();window.addEventListener('pageshow',onShow);
+  document.addEventListener('focusin',focusIn);
+  document.addEventListener('focusout',focusOut);
+  const onShow=()=>{if(!document.hidden){wasOpen=false;resync();}};document.addEventListener('visibilitychange',onShow);window.addEventListener('pageshow',onShow);
   return ()=>{
-   cancelAnimationFrame(frame);timers.forEach(clearTimeout);
+   window.clearTimeout(dismissal);cancelAnimationFrame(frame);timers.forEach(clearTimeout);
    viewport?.removeEventListener('resize',resync);
    viewport?.removeEventListener('scroll',resync);
    window.removeEventListener('resize',resync);window.removeEventListener('orientationchange',orient);
-   window.removeEventListener('pageshow',onShow);
-   document.removeEventListener('focusin',resync);document.removeEventListener('focusout',resync);
+   window.removeEventListener('pageshow',onShow);document.removeEventListener('visibilitychange',onShow);
+   document.removeEventListener('focusin',focusIn);document.removeEventListener('focusout',focusOut);
    delete root.dataset.keyboardOpen;
    root.style.removeProperty('--chat-visible-height');root.style.removeProperty('--chat-safe-bottom');root.style.removeProperty('--v2-height');root.style.removeProperty('--v2-bottom');
    root.style.removeProperty('--chat-viewport-top');
@@ -160,150 +379,424 @@ export default function Workspace(){
    return()=>{active=false;};
  },[modal]);
  useEffect(()=>{document.body.classList.toggle('drawer-active',sidebarOpen||rightOpen||Boolean(modal));return()=>document.body.classList.remove('drawer-active');},[sidebarOpen,rightOpen,modal]);
- const notify=useCallback((message:string)=>{setError(message);window.setTimeout(()=>setError(''),6000)},[]);
+ const [noticeOk,setNoticeOk]=useState(false);
+ const noticeTimer=useRef<number|undefined>(undefined);
+ const notify=useCallback((message:string,ok=false)=>{
+  window.clearTimeout(noticeTimer.current);
+  setNoticeOk(ok);setError(message);
+  noticeTimer.current=window.setTimeout(()=>setError(''),ok?2200:6000);
+ },[]);
+ useEffect(()=>()=>window.clearTimeout(noticeTimer.current),[]);
  const loadThreads=useCallback(async(projectId:string)=>{const result=await api<{threads:ThreadSummary[]}>(`/api/threads?projectId=${encodeURIComponent(projectId)}`);setThreads(result.threads);return result.threads},[]);
- const loadThread=useCallback(async(id:string)=>{const token=++selection.current;setLoading(true);
- try{const data=await api<{thread:Thread}>(`/api/threads/${id}`);const all=await Promise.all(data.thread.jobs.map(async j=>{let after=0;let truncated=false;const gathered:EventRecord[]=[];for(let page=0;page<10;page++){const res=await api<{events:EventRecord[],hasMore:boolean}>(`/api/jobs/${j.id}/history?after=${after}&limit=200`).catch(()=>({events:[],hasMore:false}));gathered.push(...res.events);if(!res.hasMore)break;after=res.events.at(-1)?.id||after;if(page===9)truncated=true;}return [j.id,gathered,truncated] as const;}));
- const nativeData=data.thread.codexThreadId?await api<{thread:NativeThread}>(`/api/native-threads/${data.thread.codexThreadId}`).catch(()=>null):null;
- if(token===selection.current){setThread(data.thread);setEvents(Object.fromEntries(all.map(([jobId,items])=>[jobId,items])));setHistoryTruncated(all.some(([, ,truncated])=>truncated));setNative(nativeData?.thread||null);}}
- catch(e){if(token===selection.current)notify(String(e));}finally{if(token===selection.current)setLoading(false);}
+ const loadThread=useCallback(async(id:string,older?:{thread:Thread;events:Record<string,EventRecord[]>})=>{
+ const token=++selection.current;
+ const limit=threadIdRef.current===id?historyLimit.current+(older?historyPage:0):historyPage;
+ historyRequest.current?.abort();
+ const controller=new AbortController();
+ historyRequest.current=controller;
+ const {signal}=controller;
+ setLoading(true);
+ try{const data=older??await api<{thread:Thread}>(`/api/threads/${id}?turns=1`,{signal});
+  const loadJob=async(j:Job)=>{
+   let gathered:EventRecord[]=[];
+   let truncated=false;
+   while(true){
+    const after=gathered.at(-1)?.id??0;
+    const res=await api<{events:EventRecord[],hasMore:boolean}>(`/api/jobs/${j.id}/history?after=${after}&compact=1`,{signal});
+    gathered=appendEvents(gathered,res.events);
+    if(gathered.length>2000){gathered.length=2000;truncated=true;break;}
+    if(!res.hasMore||gathered.at(-1)?.id===after||!res.events.length)break;
+   }
+   return [j.id,gathered,truncated] as const;
+  };
+ const all=[];
+ const nativeId=data.thread.codexThreadId;
+ const history=nativeId?await readConversation(nativeId,signal,limit).catch(()=>null):null;
+ if(signal.aborted)return;
+ if(older&&nativeId&&!history)throw Error('無法載入更早的訊息，請重試');
+ const planned=conversationTimeline(history?.items??[],data.thread.jobs,{},true);
+ const needed=new Set(planned.slice(-limit).flatMap(entry=>'job' in entry?[entry.job.id]:[]));
+ const jobs=data.thread.jobs.filter(job=>!older?.events[job.id]&&
+  (needed.has(job.id)||!finishStates.includes(job.status)));
+ for(let i=0;i<jobs.length;i+=4){
+  if(signal.aborted)return;
+  all.push(...await Promise.all(jobs.slice(i,i+4).map(loadJob)));
+ }
+ if(token===selection.current){
+  if(threadIdRef.current!==id){closeToBottom.current=true;threadIdRef.current=id;}
+  const rows=Object.fromEntries(all.map(([jobId,items])=>[jobId,items]));
+  const truncated=all.some(([, ,cut])=>cut);
+  if(older){
+   const node=chatScrollRef.current?.querySelector('.v2-turn .v2-message');
+   if(node)anchor.current={node,top:node.getBoundingClientRect().top};
+   setEvents(current=>eventState({...rows,...current.events}));
+   if(truncated)setHistoryTruncated(true);
+  }else{
+   setThread(data.thread);
+   setEvents(eventState(rows));
+   setHistoryTruncated(truncated);
+  }
+  historyLimit.current=limit;
+  setVisibleTurns(limit);
+  setSyncFailed(Boolean(nativeId&&!history));
+  setNative(previous=>history??(nativeId&&previous?.id===nativeId?previous:null));
+ }}
+ catch(e){
+  if(!signal.aborted&&token===selection.current)notify(String(e));
+  controller.abort();
+ }finally{
+  if(historyRequest.current===controller)historyRequest.current=null;
+  if(token===selection.current)setLoading(false);
+ }
  },[notify]);
- const loadProject=useCallback(async(p:Project,selectFirst=true)=>{selection.current++;setProject(p);setThread(null);setNative(null);setThreads([]);setEvents({});setHistoryTruncated(false);setSidebarOpen(false);
- try{const list=await loadThreads(p.id);if(selectFirst&&list[0])await loadThread(list[0].id);const inspect=await api<{files:FileNode[];status:string;diff:string}>(`/api/projects/${p.id}/inspect`).catch(()=>({files:[],status:'',diff:''}));setFiles(inspect.files);setGit({status:inspect.status,diff:inspect.diff});}catch(e){notify(String(e));}
- },[loadThreads,loadThread,notify]);
- const init=useCallback(async()=>{try{const [{projects:ps},health,status,nativeData]=await Promise.all([api<{projects:Project[]}>('/api/projects'),api<{connected:boolean;version:string}>('/api/health'),api<CodexStatus>('/api/codex/status').catch(()=>null),api<{threads:{id:string;title:string;updatedAt:string}[]}>('/api/native-threads').catch(()=>({threads:[]}))]);setProjects(ps);setConnected(health.connected);setVersion(health.version);setCodexStatus(status);setNativeThreads(nativeData.threads);
- if(ps.length){const saved=localStorage.getItem('codex-last-project');const selected=ps.find(p=>p.id===saved)||ps[0];await loadProject(selected);} }
+ const refreshInspection=useCallback(async(id:string)=>{
+  const request=++inspectionId.current;
+  setInspecting(true);setInspectError('');
+  try{
+   const result=await api<NonNullable<typeof inspection>>('/api/projects/'+id+'/inspect');
+   if(request===inspectionId.current)setInspection({...result,revision:request});
+  }catch{
+   if(request===inspectionId.current)setInspectError('工作區讀取失敗，請重新整理。');
+  }finally{if(request===inspectionId.current)setInspecting(false);}
+ },[]);
+ async function checkHealth(){
+  setCheckingHealth(true);
+  try{
+   const next=await api<{connected:boolean;version:string}>('/api/health');
+   setConnected(next.connected);setVersion(next.version);
+   notify(next.connected?'Codex CLI 可以使用':'無法執行 Codex CLI',next.connected);
+  }catch{setConnected(false);notify('無法連接伺服器');}
+  finally{setCheckingHealth(false);}
+ }
+ function insertPrompt(text:string){
+  setPrompt(prev=>prev+(prev&&!/\s$/.test(prev)?' ':'')+text+' ');
+  setModal(null);setSidebarOpen(false);setRightOpen(false);
+  document.getElementById('prompt')?.focus({preventScroll:true});
+ }
+ const loadProject=useCallback(async(p:Project,selectFirst=true)=>{historyRequest.current?.abort();selection.current++;threadIdRef.current=null;setLoading(false);setProject(p);setThread(null);setNative(null);setThreads([]);setEvents(eventState());setHistoryTruncated(false);setSidebarOpen(false);
+ try{const list=await loadThreads(p.id);if(selectFirst&&list[0])await loadThread(list[0].id);void refreshInspection(p.id);}catch(e){notify(String(e));}
+ },[loadThreads,loadThread,notify,refreshInspection]);
+ const init=useCallback(async()=>{try{const [{projects:ps},health,status,nativeData]=await Promise.all([api<{projects:Project[]}>('/api/projects'),api<{connected:boolean;version:string}>('/api/health'),api<CodexStatus>('/api/codex/status').catch(()=>null),api<{threads:{id:string;title:string;updatedAt:string}[]}>('/api/native-threads').catch(()=>({threads:[]}))]);setConnected(health.connected);setVersion(health.version);setCodexStatus(status);
+ if(status?.usageWindows.length)setQuota({windows:status.usageWindows,time:new Date().toLocaleString('zh-TW',{hour12:false})});
+ if(status){
+   const saved=restoreModel(status.models);
+   setModel(saved);
+   setEffort(restoreEffort(status.models.find(m=>m.id===(saved||status.defaultModel))));
+  }setNativeThreads(nativeData.threads);
+ if(ps[0])await loadProject(ps[0]);else notify('尚未設定固定工作區'); }
  catch(e){notify(e instanceof Error?e.message:'無法連線至伺服器');}},[loadProject,notify]);
  useEffect(()=>{if(auth!=='ready')return;const timer=window.setTimeout(()=>{void init();},0);return()=>window.clearTimeout(timer);},[auth,init]);
- useEffect(()=>{if(project)localStorage.setItem('codex-last-project',project.id);},[project]);
- useEffect(()=>{const onKey=(e:KeyboardEvent)=>{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();setSearch('');setModal('search');}if(e.key==='Escape'){setModal(null);setSidebarOpen(false);setRightOpen(false);}};window.addEventListener('keydown',onKey);return()=>window.removeEventListener('keydown',onKey);},[]);
- const activeJob=useMemo(()=>thread?.jobs.find(j=>j.status==='running'||j.status==='queued')||null,[thread]);
+
+ useEffect(()=>{const onKey=(e:KeyboardEvent)=>{if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();setSearch('');setModal('search');}if(e.key==='Escape'){closeModal();if(activeModal)return;setSidebarOpen(false);setRightOpen(false);}};window.addEventListener('keydown',onKey);return()=>window.removeEventListener('keydown',onKey);},[closeModal,activeModal]);
+ useEffect(()=>{
+  if(auth!=='ready')return;
+  const abort=new AbortController();
+  const refreshList=()=>{
+   if(document.hidden)return;
+   void api<{threads:typeof nativeThreads}>('/api/native-threads',{signal:abort.signal})
+    .then(result=>setNativeThreads(result.threads))
+    .catch(()=>{if(!abort.signal.aborted)notify('未能更新原生對話清單');});
+  };
+  if(sidebarOpen)refreshList();
+  document.addEventListener('visibilitychange',refreshList);
+  window.addEventListener('focus',refreshList);
+  return ()=>{
+   abort.abort();
+   document.removeEventListener('visibilitychange',refreshList);
+   window.removeEventListener('focus',refreshList);
+  };
+ },[auth,sidebarOpen,notify]);
+ const displayJobs=useMemo(()=>jobsWithLiveStatus(thread?.jobs??[],layout),[thread?.jobs,layout]);
+ const activeJob=displayJobs.find(job=>job.status==='running'||job.status==='queued')||null;
  const sidebarThreads=useMemo(()=>{
   const nativeById=new Map(nativeThreads.map(item=>[item.id,item]));const knownNativeIds=new Set<string>();
-  const combined:Array<{key:string;threadId:string|null;codexThreadId:string|null;title:string;updatedAt:string}>=threads.map(item=>{if(item.codexThreadId)knownNativeIds.add(item.codexThreadId);const nativeItem=item.codexThreadId?nativeById.get(item.codexThreadId):null;return {key:`web-${item.id}`,threadId:item.id,codexThreadId:item.codexThreadId,title:nativeItem?.title||item.title,updatedAt:nativeItem?.updatedAt||item.updatedAt};});
+  const combined:SidebarItem[]=threads.map(item=>{if(item.codexThreadId)knownNativeIds.add(item.codexThreadId);const nativeItem=item.codexThreadId?nativeById.get(item.codexThreadId):null;return {key:`web-${item.id}`,threadId:item.id,codexThreadId:item.codexThreadId,title:nativeItem?.name||(item.customTitle?item.title:nativeItem?.title||item.title),updatedAt:nativeItem?.updatedAt||item.updatedAt};});
   for(const item of nativeThreads)if(!knownNativeIds.has(item.id))combined.push({key:`native-${item.id}`,threadId:null,codexThreadId:item.id,title:item.title,updatedAt:item.updatedAt});
   return combined.sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
  },[threads,nativeThreads]);
- // Native sessions include the messages produced by WebUI jobs. Display only
- // native turns not represented by those jobs to avoid showing the same prompt
- // and reply twice. Match from newest to oldest so repeated prompts remain stable.
- const nativeVisibleItems=useMemo(()=>{
-  if(!native)return [];
-  const groups:Array<typeof native.items>=[];
-  for(const item of native.items){
-   if(item.role==='user'||!groups.length)groups.push([item]);
-   else groups[groups.length-1].push(item);
+ const fullTimeline=useMemo(()=>conversationTimeline(native?.items??[],displayJobs,layout),[native,displayJobs,layout]);
+ const timeline=useMemo(()=>fullTimeline.slice(-visibleTurns),[fullTimeline,visibleTurns]);
+ const hasOlder=fullTimeline.length>visibleTurns;
+ function showOlder(){
+  if(thread&&hasOlder&&!loading&&!historyRequest.current)void loadThread(thread.id,{thread,events});
+ }
+ useLayoutEffect(()=>{
+  const saved=anchor.current;
+  anchor.current=null;
+  const chat=chatScrollRef.current;
+  if(chat&&saved&&chat.contains(saved.node)){
+   chat.scrollTop+=saved.node.getBoundingClientRect().top-saved.top;
+   updateScrollPosition();
   }
-  const hidden=new Set<number>();
-  for(const job of [...(thread?.jobs||[])].reverse()){
-   for(let i=groups.length-1;i>=0;i--){
-    if(!hidden.has(i)&&groups[i][0]?.role==='user'&&groups[i][0].text.trim()===job.prompt.trim()){
-     hidden.add(i);break;
-    }
-   }
-  }
-  return groups.flatMap((group,index)=>hidden.has(index)?[]:group);
- },[native,thread?.jobs]);
- const selectedProjectId=project?.id;
+ },[visibleTurns,updateScrollPosition]);
  const jobIds=thread?.jobs.filter(j=>!finishStates.includes(j.status)).map(j=>j.id).join(',')||'';
- useEffect(()=>{if(!thread||!jobIds)return;
+ useEffect(()=>{if(!ready||!thread||!jobIds)return;
  const live=jobIds.split(',').filter(Boolean).map(id=>{
-   const current=events[id]||[];const cursor=current.at(-1)?.id||0;const stream=new EventSource(`/api/jobs/${id}/events?after=${cursor}`);
-   stream.onmessage=message=>{try{const item=JSON.parse(message.data) as EventRecord;setEvents(s=>{const list=s[id]||[];if(list.some(e=>e.id===item.id))return s;return {...s,[id]:[...list,item]};});
-      if(item.type==='webui.finished'){stream.close();void loadThread(thread.id);if(project){void loadThreads(project.id);void api<{files:FileNode[],status:string,diff:string}>(`/api/projects/${project.id}/inspect`).then(x=>{setFiles(x.files);setGit({status:x.status,diff:x.diff})});}}
-    }catch{}};
-   stream.onerror=()=>{stream.close();window.setTimeout(()=>{void loadThread(thread.id)},1600)};
-   return stream;
- });return()=>live.forEach(s=>s.close());
+   const current=events[id]||[];const cursor=current.at(-1)?.id||0;const stream=new EventSource(`/api/jobs/${id}/events?after=${cursor}&compact=1`);
+   let frame=0;
+   let pending:EventRecord[]=[];
+   const flush=()=>{
+    frame=0;
+    const batch=pending;
+    pending=[];
+    setEvents(previous=>receiveBatch(previous,id,batch));
+   };
+   stream.onmessage=message=>{
+    const data=JSON.parse(message.data) as EventRecord|EventRecord[];
+    const batch=Array.isArray(data)?data:[data];
+    pending.push(...batch);
+    if(batch.some(item=>item.type==='webui.finished')){
+     stream.close();
+     cancelAnimationFrame(frame);
+     flush();
+     void loadThread(thread.id);
+     if(project){void loadThreads(project.id);void refreshInspection(project.id);}
+    }else if(!frame)frame=requestAnimationFrame(flush);
+   };
+   // EventSource resumes with Last-Event-ID after a transient disconnect.
+   let retry:number|undefined;
+   stream.onerror=()=>{retry??=window.setTimeout(()=>{retry=undefined;void loadThread(thread.id);},1600);};
+   stream.onopen=()=>{window.clearTimeout(retry);retry=undefined;};
+   return ()=>{stream.close();cancelAnimationFrame(frame);window.clearTimeout(retry);};
+ });return()=>live.forEach(close=>close());
  // Do not re-create streams per incoming event (cursor only used at connection time).
  // eslint-disable-next-line react-hooks/exhaustive-deps
- },[jobIds,thread?.id,project?.id,loadThread,loadThreads]);
- useEffect(()=>{if(!native?.id||!thread?.id)return;const stream=new EventSource(`/api/native-threads/${native.id}/events`);stream.onmessage=()=>{void loadThread(thread.id);if(selectedProjectId)void loadThreads(selectedProjectId);};stream.onerror=()=>{stream.close();};return()=>stream.close();},[native?.id,thread?.id,selectedProjectId,loadThread,loadThreads]);
+ },[jobIds,thread?.id,project?.id,loadThread,loadThreads,ready,generation]);
  useEffect(()=>{
-  const container=chatScrollRef.current;
-  if(container&&closeToBottom.current)container.scrollTop=container.scrollHeight;
- },[thread?.jobs.length,events,native?.items.length]);
+  const id=thread?.codexThreadId;
+  // The job stream already carries these updates. Refresh native history once on finish.
+  if(!ready||!id||jobIds)return;
+  let disposed=false;
+  const controller=new AbortController();
+  let pending=false;
+  let again=false;
+  const refresh=async()=>{
+   if(disposed||document.hidden)return;
+   if(pending){again=true;return;}
+   pending=true;
+   const token=selection.current;
+   try{
+    const history=await readConversation(id,controller.signal,visibleTurns);
+    if(!disposed&&token===selection.current){setNative(history);setSyncFailed(false);}
+   }catch{
+    if(!disposed&&token===selection.current)setSyncFailed(true);
+   }finally{
+    pending=false;
+    if(again){again=false;void refresh();}
+   }
+  };
+  const stream=new EventSource('/api/native-threads/'+encodeURIComponent(id)+'/events');
+  stream.onmessage=()=>{void refresh();};
+  let reconnecting=false;
+  stream.onerror=()=>{reconnecting=true;};
+  stream.onopen=()=>{if(reconnecting){reconnecting=false;void refresh();}};
+  const retry=window.setInterval(()=>{if(reconnecting)void refresh();},30000);
+  if(generation>0)void refresh();
+  return ()=>{
+   disposed=true;controller.abort();stream.close();window.clearInterval(retry);
+
+  };
+ },[thread?.codexThreadId,jobIds,ready,generation,visibleTurns]);
+ useEffect(()=>{
+  const chat=chatScrollRef.current;
+  if(chat&&closeToBottom.current)scrollToLatest(chat);
+  updateScrollPosition();
+ },[thread?.id,thread?.jobs.length,events,native?.items.length,updateScrollPosition]);
+ useEffect(()=>{
+  const chat=chatScrollRef.current;
+  if(!chat)return;
+  const observer=new ResizeObserver(()=>{
+   if(closeToBottom.current)scrollToLatest(chat);
+   updateScrollPosition();
+  });
+  observer.observe(chat);
+  if(chat.firstElementChild)observer.observe(chat.firstElementChild);
+  return ()=>observer.disconnect();
+ },[auth,thread?.id,updateScrollPosition]);
  async function login(e:React.FormEvent){e.preventDefault();setLoginBusy(true);try{await post('/api/auth',{password});setPassword('');setAuth('ready');}catch(e){notify(e instanceof Error?e.message:'登入失敗');}finally{setLoginBusy(false);}}
- async function addProject(e:React.FormEvent){e.preventDefault();try{const result=await post('/api/projects',{name:projectName,path});const newP=result.project as Project;setProjects(s=>[newP,...s.filter(p=>p.id!==newP.id)]);setPath('');setProjectName('');setModal(null);await loadProject(newP,false);}catch(e){notify(e instanceof Error?e.message:'新增失敗');}}
- async function newThread(){if(!project){setModal('project');return;}try{const data=await post('/api/threads',{projectId:project.id});const t=data.thread as Thread;selection.current++;setThreads(x=>[{id:t.id,projectId:t.projectId,title:t.title,updatedAt:t.updatedAt,codexThreadId:null,modelRoute:null},...x]);setThread(t);setNative(null);setEvents({});setHistoryTruncated(false);setSidebarOpen(false);setPrompt('');}catch(e){notify(String(e));}}
+ async function newThread(){if(!project){await init();return;}try{const data=await post('/api/threads',{projectId:project.id});const t=data.thread as Thread;historyRequest.current?.abort();selection.current++;threadIdRef.current=null;setVisibleTurns(historyPage);setLoading(false);setThreads(x=>[{id:t.id,projectId:t.projectId,title:t.title,updatedAt:t.updatedAt,codexThreadId:null,modelRoute:null},...x]);setThread(t);setSyncFailed(false);setNative(null);setEvents(eventState());setHistoryTruncated(false);setSidebarOpen(false);setPrompt('');}catch(e){notify(String(e));}}
  async function selectNative(codexThreadId:string){if(!project)return;try{const data=await post('/api/threads',{projectId:project.id,codexThreadId});const current=data.thread as Thread;await loadThreads(project.id);await loadThread(current.id);setSidebarOpen(false);}catch(e){notify(e instanceof Error?e.message:'無法開啟原生對話');}}
  async function submit(){const content=prompt.trim();if(!project||!content||submitting||activeJob?.status==='queued')return;
+ const field=document.activeElement;
+ if(field instanceof HTMLTextAreaElement&&field.id==='prompt'&&
+    (window.matchMedia('(pointer: coarse)').matches||document.documentElement.dataset.keyboardOpen==='true')){
+  field.blur();
+ }
  setSubmitting(true);try{
- if(activeJob){await post(`/api/jobs/${activeJob.id}/steer`,{prompt:content});setPrompt('');return;}
+ if(activeJob){
+  await post(`/api/jobs/${activeJob.id}/steer`,{prompt:content});
+  setPrompt(value=>value===prompt?'':value);
+  notify('已追加指示',true);
+  return;
+ }
  let current=thread;if(!current){const data=await post('/api/threads',{projectId:project.id});current=data.thread as Thread;setThread(current);}
  const requestKey=globalThis.crypto?.randomUUID?.()||`webui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
  const data=await post(`/api/threads/${current!.id}/turns`,{prompt:content,sandbox,model,effort,requestKey});
- setPrompt('');const job=data.job as Job;
+ setPrompt(value=>value===prompt?'':value);const job=data.job as Job;
  setThread(s=>s&&s.id===current!.id?{...s,title:s.title==='新的對話'?content.slice(0,36):s.title,jobs:[...s.jobs,job]}:s);
  await loadThreads(project.id);
  }catch(e){notify(e instanceof Error?e.message:'發送失敗');}finally{setSubmitting(false);}}
  async function stop(){if(!activeJob)return;try{await post(`/api/jobs/${activeJob.id}/cancel`,{});}catch(e){notify(String(e));}}
  async function approve(jobId:string,requestId:string,decision:'accept'|'acceptForSession'|'decline'){try{await post(`/api/jobs/${jobId}/approval`,{requestId,decision});}catch(e){notify(e instanceof Error?e.message:'無法處理批准');throw e;}}
+ function manage(item:SidebarItem,action:'actions'|'rename'|'delete'){
+  setTargetThread(item);setActionError('');setModal(action);
+ }
+ async function changeThread(title?:string){
+  if(!targetThread||changing||!project)return;
+  const target=targetThread;
+  setChanging(true);setActionError('');
+  try{
+   const id=target.threadId??(await post('/api/threads',{projectId:project.id,codexThreadId:target.codexThreadId}) as {thread:Thread}).thread.id;
+   const deleting=title===undefined;
+   await api('/api/threads/'+encodeURIComponent(id),{
+    method:deleting?'DELETE':'PATCH',
+    body:JSON.stringify(deleting?{confirm:id,codexThreadId:target.codexThreadId}:{title})
+   });
+   if(deleting){
+    setThreads(all=>all.filter(row=>row.id!==id));
+    setNativeThreads(all=>all.filter(row=>row.id!==target.codexThreadId));
+    if(thread?.id===id){
+     historyRequest.current?.abort();selection.current++;threadIdRef.current=null;setLoading(false);
+     setThread(null);setNative(null);setEvents(eventState());setSyncFailed(false);setHistoryTruncated(false);
+    }
+   }else{
+    setNativeThreads(all=>all.map(item=>item.id===target.codexThreadId?{...item,name:title,title}:item));
+    setThread(t=>t?.id===id?{...t,title,customTitle:true}:t);
+    await loadThreads(project.id);
+   }
+   setModal(null);
+   notify(deleting?'已刪除對話':'已重新命名',true);
+  }catch(e){setActionError(e instanceof Error?e.message:'操作失敗');}
+  finally{setChanging(false);}
+ }
  const selectThread=async(id:string)=>{setSidebarOpen(false);await loadThread(id);};
- const filtered=useMemo(()=>threads.map(t=>({id:t.id,type:'thread',text:t.title,sub:'此工作區的對話'})).filter(x=>(x.text+x.sub).toLowerCase().includes(search.toLowerCase())),[threads,search]);
+ const activity=phase==='offline'?'連線中斷，正在重試':phase==='connecting'?'正在重新連線':
+  loading?'正在載入對話':submitting?'正在送出':'';
+ const activeTitle=useMemo(()=>thread?(sidebarThreads.find(item=>item.threadId===thread.id)?.title||thread.title):'新增對話',[thread,sidebarThreads]);
+ const filtered=useMemo(()=>sidebarThreads.filter(item=>item.title.toLowerCase().includes(search.trim().toLowerCase())),[sidebarThreads,search]);
  const selectedModel=codexStatus?.models.find(m=>m.id===(model||codexStatus?.defaultModel));
  const modelDisplay=selectedModel?.name||model||codexStatus?.defaultModel||'預設模型';
  const modelEfforts=selectedModel?.reasoningEfforts||[];
- const cliBadge=connected?<><CircleCheck size={14}/><span>{version||'Codex CLI 已連接'}</span></>:<><CircleAlert size={14}/><span>Codex CLI 未連接</span></>;
+ const cliBadge=connected?<><CircleCheck size={14}/><span>{version?'Codex CLI · '+version:'Codex CLI 已連接'}</span></>:<><CircleAlert size={14}/><span>Codex CLI 未連接</span></>;
  if(auth==='checking')return <main className="auth-page"><div className="loading-box"><LoaderCircle size={26} className="spin"/>正在連線至伺服器…</div></main>;
  if(auth==='login')return <main className="auth-page"><form onSubmit={login} className="login-card"><div className="login-icon"><Bot size={30}/></div><h1>Codex WebUI</h1><p>登入你的 Ubuntu Codex 工作空間</p>{!configured&&<div className="setup-warning"><CircleAlert size={17}/>尚未設定網站密碼。請在 Ubuntu 設定 WEBUI_PASSWORD_HASH。</div>}
  <label htmlFor="password">登入密碼</label><input id="password" type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} placeholder="輸入網站密碼"/><button className="primary-button" disabled={loginBusy||!configured}>{loginBusy?<LoaderCircle size={16} className="spin"/>:<LockKeyhole size={16}/>}登入</button><span className="login-hint"><ShieldCheck size={14}/> 僅供私人 VPN 網路存取</span></form>{error&&<div role="alert" className="toast">{error}</div>}</main>;
+ const modelButton=<button type="button" className="composer-model-trigger" aria-label="選擇模型與推理強度" aria-haspopup="dialog" title={modelDisplay+(effort?' · '+effort:'')} disabled={Boolean(activeJob)} onClick={()=>{setModelPickerStep('model');setModal('model');}}>
+     <span className="composer-model-label">{modelDisplay}{effort?' · '+effort:''}</span><ChevronDown size={13}/>
+    </button>;
+ const sessionHeader=<div className="session-head"><div className="session-heading-group"><div className="session-title"><span>{activeTitle}</span></div><div className="session-subtitle">{activity?<span className="activity" role="status"><i aria-hidden="true"/>{activity}</span>:project?.path||'固定工作區'}</div>{!activity&&modelButton}</div>
+   <div className="session-actions"><span className="project-branch"><GitBranch size={13}/> workspace</span><button type="button" className="outline-btn" aria-label={rightOpen?'關閉檔案檢視':'開啟檔案檢視'} aria-controls="right-panel" aria-expanded={rightOpen} onClick={()=>{setRightOpen(x=>!x);setSidebarOpen(false);}}><PanelRight size={20}/><span className="hide-small">檔案</span></button></div>
+  </div>;
  return <div className="app">
- <header className="topbar"><button className="icon-btn hamburger" type="button" title="開啟選單" onClick={()=>setSidebarOpen(true)}><PanelLeft size={19}/></button>
+ <header className="topbar"><button className="icon-btn hamburger" type="button" title="切換對話側欄" aria-controls="conversation-sidebar" onClick={()=>{
+  if(window.matchMedia('(max-width:767px)').matches)setSidebarOpen(open=>!open);
+  else setDesktopCollapsed(collapsed=>!collapsed);
+ }}><PanelLeft size={19}/></button>
  <div className="brand"><span>Codex</span></div>
+ <div className="mobile-session">{sessionHeader}</div>
  <button className="top-search" type="button" onClick={()=>{setSearch('');setModal('search');}}><Search size={16}/><span>搜尋對話...</span><span className="keycap">⌘ K</span></button>
- <div className="top-actions"><span className={`connected-label ${connected?'connected':'disconnected'}`}><span className="dot"/>{connected?'Codex 已連接':'Codex 離線'}</span><button className="icon-btn" title="設定" onClick={()=>setModal('settings')}><Settings2 size={19}/></button></div>
+ <div className="top-actions"><span className={`connected-label ${connected?'connected':'disconnected'}`}><span className="dot"/>{connected?'Codex 已連接':'Codex 離線'}</span><button className="icon-btn" title="設定" onClick={()=>setModal('settings')}><Settings2 size={21}/></button></div>
  </header>
  <div className="body">
- <aside className={`sidebar ${sidebarOpen?'open':''}`}>
-  <button className="new-btn" onClick={()=>void newThread()}><Plus size={18}/>新增對話</button>
-  <nav className="side-nav"><button className="nav-item active" onClick={()=>setSidebarOpen(false)}><Command size={17}/>工作區</button><button className="nav-item" onClick={()=>setModal('skills')}><Code2 size={17}/>Skills</button><button className="nav-item" onClick={()=>setModal('mcp')}><TerminalSquare size={17}/>MCP</button><button className="nav-item" onClick={()=>setModal('settings')}><Settings2 size={17}/>設定</button></nav>
+ <aside id="conversation-sidebar" className={`sidebar ${sidebarOpen?'open':''} ${desktopCollapsed?'desktop-collapsed':''}`}>
+  <button className="new-btn" onClick={()=>void newThread()}><Plus size={18}/>{project?'新增對話':'重新連接工作區'}</button>
+  <nav className="conversation-tools" aria-label="工作區工具">
+   <button type="button" onClick={()=>{setSearch('');setModal('search');}}><Search size={16}/>搜尋</button>
+   <button type="button" onClick={()=>{setDirectoryQuery('');setModal('skills');}}><Code2 size={16}/>Skills</button>
+   <button type="button" onClick={()=>{setDirectoryQuery('');setModal('mcp');}}><TerminalSquare size={16}/>MCP</button>
+  </nav>
   <div className="workspace-path"><FolderGit2 size={15}/><span>{project?.path||'正在載入工作區…'}</span></div>
   <div className="sidebar-conversations"><div className="section"><div className="section-heading"><span>對話</span><span>{sidebarThreads.length}</span></div>
-   {sidebarThreads.map(item=><button className={`thread ${thread?.id===item.threadId||thread?.codexThreadId===item.codexThreadId?'selected':''}`} key={item.key} onClick={()=>item.threadId?void selectThread(item.threadId):void selectNative(item.codexThreadId!)}><Code2 size={16}/><span className="thread-label">{item.title}</span></button>)}
+   {sidebarThreads.map(item=><div className="thread-row" key={item.key} onPointerDown={e=>closingRows.current.delete(e.currentTarget)} onScroll={onThreadScroll}><div className="thread-main"><button className={`thread ${thread?.id===item.threadId||(item.codexThreadId&&thread?.codexThreadId===item.codexThreadId)?'selected':''}`} onClick={()=>item.threadId?void selectThread(item.threadId):void selectNative(item.codexThreadId!)}><Code2 size={16}/><span className="thread-label">{item.title}</span></button>
+    <button type="button" className="thread-more" aria-label={'管理對話 '+item.title} onClick={()=>manage(item,'actions')}><Ellipsis size={18}/></button>
+    </div><div className="thread-swipe">
+     <button type="button" aria-label="重新命名" onClick={()=>manage(item,'rename')}><Pencil size={18}/></button>
+     <button type="button" aria-label="刪除對話" onClick={()=>manage(item,'delete')}><Trash2 size={18}/></button>
+    </div></div>)}
    {!sidebarThreads.length&&<div className="empty-side">尚無對話紀錄</div>}
   </div>
   </div><div className="sidebar-footer"><span className={`status-dot ${connected?'ok':''}`}/><strong>Codex</strong><span>{connected?'已連接':'無法連接'}</span><span className="version">LOCAL</span></div>
  </aside>
  <div className={`scrim ${sidebarOpen?'active':''}`} onClick={()=>setSidebarOpen(false)}/>
  <main className="main" onTouchStart={handleSwipeStart} onTouchEnd={handleSwipeEnd} onTouchCancel={()=>{gestureStart.current=null;}}>
-  <div className="session-head"><div className="session-heading-group"><div className="session-title"><span>{thread?.title||'新增對話'}</span></div><div className="session-subtitle">{project?.path||'固定工作區'}</div></div>
-   <div className="session-actions"><span className="project-branch"><GitBranch size={13}/> workspace</span><button type="button" className="outline-btn" aria-label={rightOpen?'關閉檔案檢視':'開啟檔案檢視'} aria-controls="right-panel" aria-expanded={rightOpen} onClick={()=>{setRightOpen(x=>!x);setSidebarOpen(false);}}><PanelRight size={15}/><span className="hide-small">檔案</span></button></div>
-  </div>
-  <div className="chat-scroll" ref={chatScrollRef} onScroll={event=>{const el=event.currentTarget;closeToBottom.current=el.scrollHeight-el.scrollTop-el.clientHeight<110;}}><div className="chat-content">
-  {!project?<div className="welcome-screen"><div className="welcome-icon"><Bot size={31}/></div><h1>正在連接固定工作區</h1><p>確認 DEFAULT_PROJECT_PATH 指向這個 Codex 工作區即可開始使用。</p></div>:
-   thread?<>{historyTruncated&&<div className="error-box"><AlertCircle size={16}/>此對話的歷史事件過多，僅載入最近的 2,000 筆。</div>}{native?<><div className="native-messages">{nativeVisibleItems.map(item=><div className={`native-message ${item.role}`} key={item.id}>{item.role==='tool'?<details className="v2-tool"><summary>{item.type||'Codex 工具'} · 檢視原生紀錄</summary><pre>{item.text||'此工具沒有文字輸出'}</pre></details>:<><strong>{item.role==='user'?'你':'Codex'}</strong>{item.role==='assistant'?<div className="markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml>{item.text}</ReactMarkdown></div>:<p>{item.text}</p>}</>}</div>)}</div>{native.usage&&<div className="token-usage">本對話累計 · 輸入 {native.usage.input_tokens||0} · 輸出 {native.usage.output_tokens||0} · 總計 {native.usage.total_tokens||0} tokens</div>}</>:null}{thread.jobs.length>0&&<MessageStream jobs={thread.jobs} events={events}/>}</>:<div className="empty-chat"><div className="empty-mark"><Bot size={32}/></div><h2>從一個指令開始</h2><p>Codex 將在 <strong>{project.name}</strong> 專案目錄中工作。</p><div className="example-prompts"><span onClick={()=>setPrompt('檢查專案架構並提出改善建議')}>檢查專案架構</span><span onClick={()=>setPrompt('執行現有測試並整理問題')}>執行測試</span><span onClick={()=>setPrompt('閱讀 README 並說明專案如何運作')}>瞭解專案</span></div></div>}
+  <div className="desktop-session">{sessionHeader}</div>
+  <div className="chat-scroll" ref={chatScrollRef} onScroll={e=>{
+   updateScrollPosition();
+   if(!closeToBottom.current&&e.currentTarget.scrollTop<180)showOlder();
+  }}><div className="chat-content">
+  {!project?<div className="welcome-screen"><div className="welcome-icon"><Bot size={31}/></div><h1>等待連接工作區</h1><p>確認 DEFAULT_PROJECT_PATH 指向這個 Codex 工作區即可開始使用。</p></div>:
+   thread&&(timeline.length>0||syncFailed)?<>{historyTruncated&&<div className="error-box"><AlertCircle size={16}/>此對話的歷史事件過多，僅載入前 2,000 筆合併後的事件。</div>}{syncFailed&&thread.codexThreadId&&<div className="error-box">部分對話尚未同步。<button className="outline-btn sync-retry" type="button" onClick={()=>void loadThread(thread.id)}>重試</button></div>}
+   {hasOlder&&<button className="history-more" type="button" disabled={loading} onClick={showOlder}>{loading?'載入中…':'載入更早的訊息'}</button>}
+   <MessageStream timeline={timeline} events={events}/>
+   {native?.usage&&<div className="token-usage">本對話累計 · 輸入 {native.usage.input_tokens||0} · 輸出 {native.usage.output_tokens||0} · 總計 {native.usage.total_tokens||0} tokens</div>}</>:<div className="empty-chat"><div className="empty-mark"><Bot size={32}/></div><h2>從一個指令開始</h2><p>Codex 將在 <strong>{project.name}</strong> 專案目錄中工作。</p><div className="example-prompts">{['檢查專案架構','執行測試','瞭解專案'].map(text=><button type="button" key={text} onClick={()=>insertPrompt(text)}>{text}</button>)}</div></div>}
    </div></div>
   <ApprovalDock jobs={thread?.jobs||[]} events={events} onApproval={approve}/>
   <div className="composer-wrap"><form className="composer" onSubmit={e=>{e.preventDefault();void submit();}}>
    <label htmlFor="prompt" className="screen-reader-only">傳送訊息給 Codex</label>
-   <textarea id="prompt" onMouseDown={e=>{if(window.matchMedia('(pointer: coarse)').matches && document.activeElement!==e.currentTarget){e.currentTarget.focus({preventScroll:true});e.preventDefault();}}} placeholder={activeJob?.status==='running'?'追加指示至進行中的 Codex…':project?'向 Codex 傳送訊息...':'請先新增或選擇專案'} value={prompt} onChange={e=>setPrompt(e.target.value)} disabled={!project||activeJob?.status==='queued'} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();void submit();}}} rows={3}/>
+   <textarea id="prompt" onMouseDown={e=>{if(window.matchMedia('(pointer: coarse)').matches && document.activeElement!==e.currentTarget){e.currentTarget.focus({preventScroll:true});e.preventDefault();}}} placeholder={activeJob?.status==='running'?'追加指示至進行中的 Codex…':project?'傳訊息給 Codex':'請先連接工作區'} value={prompt} onChange={e=>setPrompt(e.target.value)} disabled={!project||activeJob?.status==='queued'} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();void submit();}}} rows={2}/>
    <div className="composer-actions">
-    <button type="button" className="composer-model-trigger" aria-label="選擇模型與推理強度" aria-haspopup="dialog" title={modelDisplay+(effort?' · '+effort:'')} disabled={Boolean(activeJob)} onClick={()=>{setModelPickerStep('model');setModal('model');}}>
-     <span className="composer-model-label">{modelDisplay}{effort?' · '+effort:''}</span><ChevronDown size={13}/>
-    </button>
+    {modelButton}
     <button type="button" className="composer-sandbox-trigger" aria-label={`選擇執行權限：${sandbox==='workspace-write'?'工作區寫入':'唯讀'}`} title={sandbox==='workspace-write'?'工作區寫入':'唯讀'} aria-haspopup="dialog" disabled={Boolean(activeJob)} onClick={()=>setModal('sandbox')}>
-     <span className="composer-sandbox-label">{sandbox==='workspace-write'?'工作區寫入':'唯讀'}</span><ChevronDown size={13}/>
+     <span className="permission-icon" aria-hidden="true">{sandbox==='workspace-write'?<ShieldCheck size={22}/>:<LockKeyhole size={20}/>}</span><span className="composer-sandbox-label">{sandbox==='workspace-write'?'工作區寫入':'唯讀'}</span><ChevronDown size={13}/>
     </button>
     {activeJob&&<button type="button" className="v2-stop-btn" onClick={()=>void stop()} title="停止目前回合" aria-label="停止目前回合"><Square size={15} fill="currentColor"/></button>}
-    <button type="submit" className="send-btn" disabled={!prompt.trim()||!project||submitting||activeJob?.status==='queued'} title={activeJob?'追加指示':'傳送'} aria-label={activeJob?'追加指示':'傳送'}>{submitting?<LoaderCircle size={17} className="spin"/>:<Send size={18}/>}</button>
+    <button type="submit" className="send-btn" disabled={!prompt.trim()||!project||submitting||activeJob?.status==='queued'} title={activeJob?'追加指示':'傳送'} aria-label={activeJob?'追加指示':'傳送'}>{submitting?<LoaderCircle size={17} className="spin"/>:<ArrowUp size={23} strokeWidth={2.4}/>}</button>
    </div>
    </form><div className="footer-note">{loading?'正在載入對話…':activeJob?'工作正在 Ubuntu 持續執行；離開網頁不會停止它。':'本機 Codex App Server · 固定工作區'}</div></div>
  </main>
- {rightOpen&&<><button type="button" className="inspector-scrim" aria-label="關閉檔案檢視" onClick={()=>setRightOpen(false)}/><aside className="right open" id="right-panel" aria-label="工作區檢視面板"><div className="right-tabs"><button className={`right-tab ${rightTab==='files'?'active':''}`} onClick={()=>setRightTab('files')}><FolderClosed size={15}/>檔案</button><button className={`right-tab ${rightTab==='changes'?'active':''}`} onClick={()=>setRightTab('changes')}><GitBranch size={15}/>變更</button><button className={`right-tab ${rightTab==='output'?'active':''}`} onClick={()=>setRightTab('output')}><TerminalSquare size={15}/>輸出</button><button type="button" className="icon-btn right-close" onClick={()=>setRightOpen(false)} aria-label="關閉檔案檢視"><X size={17}/></button></div><div className="right-body">
- {rightTab==='files'?<><div className="right-h2"><span><FolderGit2 size={15}/> {project?.name||'專案檔案'}</span><button className="tiny-btn" aria-label="重新整理檔案" onClick={()=>{if(project)void api<{files:FileNode[],status:string,diff:string}>(`/api/projects/${project.id}/inspect`).then(x=>{setFiles(x.files);setGit({status:x.status,diff:x.diff})})}}><RefreshCw size={14}/></button></div><FileList files={files}/>{!files.length&&<p className="empty-side">沒有可顯示的檔案</p>}</>:
- rightTab==='changes'?<><div className="right-h2">Git 工作目錄變更</div><pre className="git-output">{git.status||'工作目錄乾淨，或目前未選取專案。'}</pre><div className="right-h2">變更摘要</div><pre className="git-output">{git.diff||'沒有未提交的差異摘要。'}</pre></>:
+ {showRight&&<><button type="button" className="inspector-scrim" inert={!rightOpen} aria-label="關閉檔案檢視" onClick={()=>setRightOpen(false)}/><aside className="right open" onAnimationEnd={onRightExit} inert={!rightOpen} id="right-panel" aria-label="工作區檢視面板"><div className="right-tabs"><button className={`right-tab ${rightTab==='files'?'active':''}`} onClick={()=>setRightTab('files')}><FolderClosed size={15}/>檔案</button><button className={`right-tab ${rightTab==='changes'?'active':''}`} onClick={()=>setRightTab('changes')}><GitBranch size={15}/>變更</button><button className={`right-tab ${rightTab==='output'?'active':''}`} onClick={()=>setRightTab('output')}><TerminalSquare size={15}/>輸出</button><button type="button" className="icon-btn right-close" onClick={()=>setRightOpen(false)} aria-label="關閉檔案檢視"><X size={20}/></button></div><div className="right-body" key={rightTab}>
+ {rightTab!=='output'&&<><div className="right-h2"><span><FolderGit2 size={15}/> {project?.name||'專案檔案'}</span>
+  <button type="button" className="tiny-btn" disabled={inspecting||!project} aria-label="重新整理檔案" onClick={()=>project&&void refreshInspection(project.id)}><RefreshCw className={inspecting?'spin':''} size={14}/></button></div>
+  {inspectError&&<p role="alert" className="error-box">{inspectError}</p>}</>}
+ {rightTab==='files'?<>{inspection&&project&&<>
+  <p className="file-hint">{inspection.files.length?'點選檔案，將相對路徑插入訊息。':'沒有可顯示的檔案'}</p>
+  <FileList key={inspection.revision} projectId={project.id} folder="" files={inspection.files} onInsert={path=>insertPrompt(JSON.stringify(path))}/>
+ </>}</>:
+ rightTab==='changes'?inspection?.gitError?<p className="file-hint">{inspection.gitError}</p>:inspection&&<>
+  <div className="right-h2">Git 工作目錄變更</div><pre className="git-output">{inspection.status||'工作目錄沒有變更'}</pre>
+  <div className="right-h2">未暫存差異摘要</div><pre className="git-output">{inspection.diff||'沒有已追蹤檔案的未暫存差異'}</pre></>:
  <><div className="right-h2">目前對話的事件輸出</div><pre className="git-output terminal-output">{thread?.jobs.flatMap(j=>(events[j.id]||[]).filter(e=>['item.completed','webui.error','turn.failed'].includes(e.type)).map(e=>JSON.stringify(e.payload,null,2))).slice(-12).join('\n\n')||'尚無 Codex 執行事件。'}</pre></>}
  </div><div className="right-bottom"><span className="circle"/>僅顯示 Ubuntu 已授權專案中的資訊</div></aside></>}
  </div>
- {modal&&<div className="modal-backdrop" onMouseDown={e=>{if(e.target===e.currentTarget)setModal(null)}}><div className="modal" role="dialog" aria-modal="true" aria-label="視窗"><header className="modal-title"><h2>{modal==='settings'?'偏好設定':modal==='project'?'新增專案':modal==='model'?(modelPickerStep==='effort'?'選擇推理強度':'選擇模型'):modal==='sandbox'?'執行權限':modal==='skills'?'Codex Skills':modal==='mcp'?'MCP 伺服器':'搜尋對話'}</h2><button className="icon-btn" onClick={()=>setModal(null)} aria-label="關閉"><X size={20}/></button></header>
- {modal==='model'?<div className="quick-options v2-model-picker">{modelPickerStep==='model'
-   ?[{value:'',label:`預設 · ${codexStatus?.defaultModel||'Codex CLI'}`},...(codexStatus?.models||[]).map(m=>({value:m.id,label:m.name}))].map(option=><button type="button" key={option.value} className="quick-option" onClick={()=>{setModel(option.value);setEffort('');const selected=codexStatus?.models.find(m=>m.id===(option.value||codexStatus?.defaultModel));if(selected?.reasoningEfforts?.length)setModelPickerStep('effort');else setModal(null);}}><span>{option.label}</span><span>{model===option.value?'✓':''}</span></button>)
-   :<><button type="button" className="v2-picker-back" onClick={()=>setModelPickerStep('model')}>← 返回模型列表</button><p className="v2-picker-caption">{modelDisplay}</p>{[{value:'',label:'預設強度'},...modelEfforts.map(v=>({value:v,label:v}))].map(option=><button type="button" key={option.value} className="quick-option" onClick={()=>{setEffort(option.value);setModal(null);}}><span>{option.label}</span><span>{effort===option.value?'✓':''}</span></button>)}</>}
-   </div>:modal==='sandbox'?<div className="quick-options">{[{value:'workspace-write',label:'可修改工作區 · workspace-write'},{value:'read-only',label:'唯讀 · read-only'}].map(option=><button type="button" key={option.value} className="quick-option" onClick={()=>{setSandbox(option.value);setModal(null);}}><span>{option.label}</span><span>{sandbox===option.value?'✓':''}</span></button>)}</div>:modal==='settings'?<div className="settings-content"><div className="settings-section-label">執行設定</div>
- <div className="form-field"><span className="form-label">模型與推理強度</span><button type="button" className="outline-btn v2-settings-model-trigger" disabled={Boolean(activeJob)} onClick={()=>{setModelPickerStep('model');setModal('model');}}><span>{modelDisplay} · {effort||'預設強度'}</span><ChevronRight size={16}/></button></div>
- <label className="form-field"><span className="form-label">Sandbox 權限</span><select className="select" value={sandbox} onChange={e=>setSandbox(e.target.value)}><option value="workspace-write">workspace-write · 可修改專案</option><option value="read-only">read-only · 唯讀</option></select></label>
- <div className="settings-section-label">剩餘額度</div><div className="usage-list">{codexStatus?.usageWindows.length?codexStatus.usageWindows.map(window=><div className="usage-row" key={window.label}><span>{window.label}</span><strong>{window.remainingPercent}%</strong></div>):<p className="form-help">目前 Codex CLI 未提供可顯示的額度資料。</p>}</div>
+ {modal&&<div className="modal-backdrop" inert={!activeModal} onMouseDown={e=>{if(e.target===e.currentTarget)closeModal()}}><div className="modal" ref={dialogPanel} data-parent={activeModal==='settings-model'?'settings':undefined} data-panel={modal} onAnimationEnd={onModalExit} role="dialog" aria-modal="true" aria-labelledby="dialog-title"><header className="modal-title"><h2 id="dialog-title">{modal==='actions'?'對話選項':modal==='rename'?'重新命名':modal==='delete'?'永久刪除對話？':modal==='settings'?'偏好設定':modal==='model'?(modelPickerStep==='effort'?'選擇推理強度':'選擇模型'):modal==='sandbox'?'執行權限':modal==='skills'?'Codex Skills':modal==='mcp'?'MCP 伺服器':'搜尋對話'}</h2><button className="icon-btn" onClick={closeModal} aria-label="關閉"><X size={20}/></button></header>
+ {targetThread&&(modal==='actions'||modal==='rename'||modal==='delete')?
+  <form className="thread-edit" onSubmit={event=>{
+   event.preventDefault();
+   if(modal==='rename'){
+    const title=String(new FormData(event.currentTarget).get('title')??'').trim();
+    if(!title){setActionError('請輸入對話名稱');return;}
+    void changeThread(title);
+   }
+  }}>
+   {modal==='rename'?<input name="title" aria-label="對話名稱" autoFocus defaultValue={targetThread.title} maxLength={80} required onFocus={e=>e.target.select()}/>:<strong>{targetThread.title}</strong>}
+   {modal==='actions'?<>
+    <button type="button" onClick={()=>manage(targetThread,'rename')}><Pencil size={16}/>重新命名</button>
+    <button type="button" className="danger" onClick={()=>manage(targetThread,'delete')}><Trash2 size={16}/>刪除對話</button>
+   </>:<>
+    {modal==='delete'&&<p>{targetThread.codexThreadId?'這會永久刪除網頁及本機 Codex 的這筆對話紀錄。':'這會永久刪除這筆網頁對話紀錄。'}刪除後無法復原。</p>}
+    {actionError&&<p role="alert">{actionError}</p>}
+    <div className="thread-confirm">
+     <button type="button" disabled={changing} onClick={closeModal}>取消</button>
+     {modal==='delete'?<button type="button" disabled={changing} className="danger" onClick={()=>void changeThread()}>永久刪除</button>:<button type="submit" disabled={changing}>儲存</button>}
+    </div>
+   </>}
+  </form>:
+ modal==='model'?<div className="quick-options v2-model-picker" key={modelPickerStep} data-step={modelPickerStep}>{modelPickerStep==='model'
+   ?[{value:'',label:`預設 · ${codexStatus?.defaultModel||'Codex CLI'}`},...(codexStatus?.models||[]).map(m=>({value:m.id,label:m.name}))].map(option=><button type="button" key={option.value} className="quick-option" aria-pressed={model===option.value} onClick={()=>{setModel(option.value);rememberModel(option.value);const selected=codexStatus?.models.find(m=>m.id===(option.value||codexStatus?.defaultModel));if(selected?.reasoningEfforts?.length){setEffort(restoreEffort(selected));setModelPickerStep('effort');}else{setEffort('');closeModal();}}}><span>{option.label}</span>{model===option.value&&<Check size={17} aria-hidden="true"/>}</button>)
+   :<><button type="button" className="v2-picker-back" onClick={()=>setModelPickerStep('model')}><ChevronLeft size={16}/>返回模型列表</button><p className="v2-picker-caption">{modelDisplay}</p>{[{value:'',label:'預設強度'},...modelEfforts.map(v=>({value:v,label:v}))].map(option=><button type="button" key={option.value} className="quick-option" aria-pressed={effort===option.value} onClick={()=>{setEffort(option.value);if(selectedModel)rememberEffort(selectedModel.id,option.value);closeModal();}}><span>{option.label}</span>{effort===option.value&&<Check size={17} aria-hidden="true"/>}</button>)}</>}
+   <ScrollJumps front="dialog" inline/></div>:modal==='sandbox'?<div className="quick-options">{[{value:'workspace-write',label:'工作區寫入'},{value:'read-only',label:'唯讀'}].map(option=><button type="button" key={option.value} className="quick-option" aria-pressed={sandbox===option.value} onClick={()=>{setSandbox(option.value);setModal(null);}}><span>{option.label}</span>{sandbox===option.value&&<Check size={17} aria-hidden="true"/>}</button>)}</div>:modal==='settings'?<div className="settings-content"><div className="settings-section-label">執行設定</div>
+ <div className="form-field"><span className="form-label">模型與推理強度</span><button type="button" className="outline-btn v2-settings-model-trigger" disabled={Boolean(activeJob)} onClick={openSettingsModel}><span>{modelDisplay} · {effort||'預設強度'}</span><ChevronRight size={16}/></button></div>
+ <label className="form-field"><span className="form-label">執行權限</span><span className="settings-select"><select className="select" disabled={Boolean(activeJob)} value={sandbox} onChange={e=>setSandbox(e.target.value)}><option value="workspace-write">工作區寫入</option><option value="read-only">唯讀</option></select><ChevronDown size={16} aria-hidden="true"/></span></label>
+ <div className="settings-section-label quota-heading">剩餘額度
+  <button type="button" className="quota-refresh" disabled={quotaState==='loading'} onClick={()=>void refreshQuota()}>
+   <RefreshCw size={15} aria-hidden="true" className={quotaState==='loading'?'spin':undefined}/>{quotaState==='loading'?'更新中':'重新整理'}
+  </button>
+ </div>
+ <div className="usage-list">{quota?quota.windows.map(window=><div className="usage-row" key={window.label}><div><span>{window.label}</span><small className="quota-reset">重置時間　{quotaResetTime(window.resetsAt)}</small></div><strong>{window.remainingPercent}%</strong></div>):<p className="form-help">目前 Codex CLI 未提供可顯示的額度資料。</p>}</div>
+ <div className="quota-updated" role="status">
+  {quotaState==='error'&&<span>更新失敗，請重試。 </span>}
+  {quota&&<>上次更新 {quota.time}</>}
+ </div>
  {viewportDebug&&<button className="outline-btn" type="button" onClick={()=>{
   const data=sessionStorage.getItem('codex-viewport-diagnostic-v1')||'[]';
   const file=new Blob([data],{type:'application/json'});
@@ -311,10 +804,28 @@ export default function Workspace(){
   link.href=url;link.download='codex-viewport-diagnostic.json';link.click();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
  }}>匯出 iPhone 版面診斷（不含訊息內容）</button>}
- <div className="settings-section-label">伺服器</div><div className="settings-health">{cliBadge}<button className="outline-btn" onClick={()=>void api<{connected:boolean;version:string}>('/api/health').then(h=>{setConnected(h.connected);setVersion(h.version)})}><RefreshCw size={14}/>重新檢查</button></div><p className="form-help">此頁使用 Ubuntu 本機既有的 Codex 登入狀態；不會要求或儲存網站密碼。</p></div>:
- modal==='skills'||modal==='mcp'?<div className="settings-content"><div className="settings-section-label">{modal==='skills'?'本機 Skills':'MCP 工具與伺服器'}</div>{(()=>{const data=modal==='skills'?skillData:mcpData;if(!data)return <p className="form-help">正在讀取 Codex 資料…</p>;if(!data.supported)return <p className="form-help">{data.message||'目前的 Codex 版本未提供此功能。'}</p>;return data.items.length?(modal==='skills'?<SkillDirectory items={data.items} onUse={name=>{setPrompt(prev=>(prev?prev+' ':'')+String.fromCharCode(36)+name+' ');setModal(null);}}/>:<McpDirectory items={data.items}/>):<p className="form-help">目前沒有可顯示的項目。</p>;})()}</div>:modal==='project'?<form onSubmit={e=>void addProject(e)} className="settings-content"><p className="form-help">只能加入位於伺服器 ALLOWED_PROJECT_ROOTS 下，且已初始化 Git 的資料夾。</p><label className="form-field"><span className="form-label">絕對路徑</span><input className="select" placeholder="/home/allen/projects/my-project" value={path} required onChange={e=>setPath(e.target.value)}/></label><label className="form-field"><span className="form-label">顯示名稱（可留空）</span><input className="select" placeholder="我的專案" value={projectName} onChange={e=>setProjectName(e.target.value)}/></label><button className="primary-button" type="submit"><Plus size={16}/>加入專案</button></form>:
- <div className="search-pane"><label className="search-input"><Search size={19}/><input autoFocus placeholder="搜尋..." value={search} onChange={e=>setSearch(e.target.value)}/></label><div className="search-results">{filtered.map(x=><button className="search-result" key={x.type+x.id} onClick={()=>{setModal(null);if(x.type==='project'){const p=projects.find(p=>p.id===x.id);if(p)void loadProject(p);}else void selectThread(x.id)}}><Search size={16}/><span><strong>{x.text}</strong><small>{x.sub}</small></span></button>)}{filtered.length===0&&<p className="empty-side">找不到結果</p>}</div></div>}
+ <div className="settings-section-label">伺服器</div><div className="settings-health"><div className="connection-state">{cliBadge}</div><button className="outline-btn" disabled={checkingHealth} onClick={()=>void checkHealth()}><RefreshCw size={14}/>重新檢查</button></div><p className="form-help">使用伺服器上已登入的 Codex 帳號。</p></div>:
+ modal==='skills'||modal==='mcp'?<div className="settings-content"><div className="settings-section-label">{modal==='skills'?'本機 Skills':'MCP 工具與伺服器'}</div>{(()=>{const data=modal==='skills'?skillData:mcpData;if(!data)return <p className="form-help">正在讀取 Codex 資料…</p>;if(!data.supported)return <p className="form-help">{data.message||'目前的 Codex 版本未提供此功能。'}</p>;const query=directoryQuery.trim().toLowerCase();
+ const matches=(value:unknown)=>label(value).toLowerCase().includes(query);
+ const items=data.items.flatMap(item=>{
+  const row=record(item);
+  if(matches(row.name)||matches(row.description))return [row];
+  if(!Array.isArray(row.tools))return [];
+  const tools=row.tools.filter(tool=>matches(record(tool).name)||matches(record(tool).description));
+  return tools.length?[{...row,tools}]:[];
+ });
+ return <><label className="search-input directory-filter"><Search size={16}/><input aria-label="篩選清單" placeholder={modal==='skills'?'搜尋 Skills':'搜尋伺服器或工具'} value={directoryQuery} onChange={e=>setDirectoryQuery(e.target.value)}/></label>
+ {items.length?(modal==='skills'?<SkillDirectory items={items} onUse={name=>insertPrompt('$'+name)}/>:<McpDirectory items={items}/>):<p className="form-help">{query?'找不到符合的項目':'目前沒有可顯示的項目。'}</p>}</>;})()}</div>:
+ <div className="search-pane"><label className="search-input"><Search size={19}/><input ref={focusSearch} aria-label="搜尋對話標題" placeholder="搜尋對話標題" value={search} onChange={e=>setSearch(e.target.value)}/></label><div className="search-results">{filtered.map(item=><button type="button" className="search-result" key={item.key} onClick={()=>{
+  setModal(null);
+  if(item.threadId)void selectThread(item.threadId);
+  else if(item.codexThreadId)void selectNative(item.codexThreadId);
+ }}><Search size={16}/><span>{item.title}</span></button>)}{filtered.length===0&&<p className="empty-side">找不到結果</p>}<ScrollJumps front="dialog" inline/></div></div>}
  </div></div>}
- {error&&<div className="toast" role="alert"><CircleAlert size={17}/>{error}<button onClick={()=>setError('')}><X size={14}/></button></div>}
+ {/* Retained exit panels must lose their floating control immediately. */}
+ {ready&&(!modal||!['model','search','skills','mcp'].includes(modal))&&(!modal||activeModal)&&(!showRight||rightOpen)&&<ScrollJumps
+  front={activeModal?'dialog':rightOpen?'files':sidebarOpen?'sidebar':'chat'}
+  key={[generation,thread?.id,modal,modelPickerStep,sidebarOpen,desktopCollapsed,rightOpen,rightTab].join(':')}/>}
+ {error&&<div className="toast" role={noticeOk?'status':'alert'}>{noticeOk?<CircleCheck size={17}/>:<CircleAlert size={17}/>}<span>{error}</span><button type="button" aria-label="關閉提示" onClick={()=>setError('')}><X size={14}/></button></div>}
  </div>
 }

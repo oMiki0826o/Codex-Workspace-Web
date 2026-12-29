@@ -144,10 +144,10 @@ export class AppServerJobManager {
         return;
       }
       if(eventType==='item/agentMessage/delta'){
-        this.#store.event(jobId,'item.delta',{type:'item.delta',itemId:params.itemId,turnId:params.turnId,delta:params.delta||''});return;
+        this.#store.streamDelta(jobId,'item.delta',{type:'item.delta',itemId:params.itemId,turnId:params.turnId,delta:params.delta||''});return;
       }
       if(eventType==='item/commandExecution/outputDelta'){
-        this.#store.event(jobId,'item.output',{type:'item.output',itemId:params.itemId,turnId:params.turnId,delta:params.delta||''});return;
+        this.#store.streamDelta(jobId,'item.output',{type:'item.output',itemId:params.itemId,turnId:params.turnId,delta:params.delta||''});return;
       }
       if(eventType==='turn/plan/updated'){
         this.#store.event(jobId,'turn.plan',{type:'turn.plan',turnId:params.turnId||turnId,plan:params.plan||[]});return;
@@ -194,6 +194,13 @@ export class AppServerJobManager {
       this.#running.set(jobId,{threadId:nativeThreadId,turnId,cancelled:false,finish});
       if(starting.cancelled){await client.interruptTurn(nativeThreadId,turnId);finish('cancelled');return;}
       this.#store.event(jobId,'turn.started',{type:'turn.started',thread_id:nativeThreadId,turn_id:turnId});
+      // A named draft gets its first native identity only when sent.
+      if(!thread.codexThreadId&&this.#store.hasCustomTitle?.(thread.id)){
+        const draft=this.#store.getThread(thread.id);
+        void client.setThreadName(nativeThreadId,draft.title).catch(()=>{
+          if(!settled)this.#store.event(jobId,'webui.warning',{message:'無法同步草稿名稱，請重新命名'});
+        });
+      }
     }catch(error){
       finish('failed',1,error instanceof Error?error.message:String(error));
       throw error;

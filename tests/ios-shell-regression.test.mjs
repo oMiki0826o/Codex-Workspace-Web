@@ -9,8 +9,8 @@ test('no separate fixed-position composer or translated header',()=>{
  assert.match(mobile,/\.chat-scroll\{[^}]*overflow-y:auto/);
 });
 test('status bar headroom persists when keyboard shrinks viewport',()=>{
- assert.match(mobile,/\.app\{[^}]*padding-top:max\(66px/);
- assert.doesNotMatch(mobile,/padding-top:max\(45px/);
+ assert.match(mobile,/\.app\{[^}]*padding-top:env\(safe-area-inset-top,0px\)/);
+ assert.doesNotMatch(mobile,/padding-top:max\(\d+px/);
 });
 test('focus requests no auto-scroll; viewport updates only height',()=>{
  assert.match(src,/focus\(\{preventScroll:true\}\)/);

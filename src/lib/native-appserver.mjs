@@ -16,7 +16,7 @@ const readText=item=>{
 export function normalizeAppServerThread(thread,workspace){
  if(!thread||!allowed(workspace,thread.cwd)||typeof thread.id!=='string')return null;
  const updates=thread.updatedAt??thread.createdAt;
- return {id:thread.id,cwd:thread.cwd,title:thread.name||thread.preview||'新的對話',updatedAt:date(updates)};
+ return {id:thread.id,cwd:thread.cwd,name:thread.name||null,title:thread.name||thread.preview||'新的對話',updatedAt:date(updates)};
 }
 export async function listAppServerSessions(client,workspace){
  const found=new Map(),cursors=new Set();let cursor=null;
@@ -41,7 +41,7 @@ export function normalizeAppServerItems(thread){
   const output=typeof item?.aggregatedOutput==='string'?item.aggregatedOutput:typeof item?.aggregated_output==='string'?item.aggregated_output:'';
   const text=content||(role==='tool'?[command,output].filter(Boolean).join('\n'):'' );
   if(role!=='tool'&&!text)continue;
-  result.push({id:item?.id||turn?.id+'-'+result.length,role,text,createdAt:item?.createdAt||null,type});
+  result.push({turnId:turn?.id,id:item?.id||turn?.id+'-'+result.length,role,text,createdAt:item?.createdAt||null,type});
  }
  return result;
 }
@@ -58,4 +58,26 @@ export async function readAppServerSession(client,workspace,threadId){
  }
  const items=normalizeAppServerItems({...thread,turns});
  return {...record,items,usage:null};
+}
+
+// Fetch metadata only. A web thread id alone cannot authorize a native rename.
+export async function renameNativeThread(client,workspace,threadId,name){
+ const {thread}=await client.readThread(threadId,{includeTurns:false});
+ if(thread?.id!==threadId||!allowed(workspace,thread.cwd))throw Error('Unknown workspace thread');
+ if(thread.name!==name)await client.setThreadName(threadId,name);
+}
+
+// Keep the prompt index for mixed web/native ordering. Older tool output and
+// replies are sent only when the reader expands the history window.
+export function recentItems(items,limit){
+ if(!Number.isSafeInteger(limit)||limit<1)return items;
+ let turns=0;
+ for(let i=items.length-1;i>=0;i--){
+  if(items[i].role!=='user'||++turns!==limit)continue;
+  if(!i)return items;
+  const index=items.slice(0,i).filter(item=>item.role==='user');
+  if(items[0].role!=='user')index.unshift({...items[0],text:''});
+  return index.concat(items.slice(i));
+ }
+ return items;
 }

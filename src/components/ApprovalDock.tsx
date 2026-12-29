@@ -1,6 +1,6 @@
 'use client';
 import {useMemo,useState} from 'react';
-import {AlertCircle,LoaderCircle} from 'lucide-react';
+import {ShieldCheck,Folder,Terminal,LoaderCircle} from 'lucide-react';
 import {collectPendingApprovals} from '@/lib/approvals/pending.mjs';
 import type {Job,EventRecord} from './types';
 
@@ -23,16 +23,18 @@ function ApprovalPrompt({pending,count,onApproval}:{pending:Pending;count:number
   catch{setBusy(false);}
  }
  return <div className="v2-approval-dock-card" aria-busy={busy}>
-  <div className="v2-approval-dock-heading"><strong><AlertCircle size={18}/>{payload.method==='item/permissions/requestApproval'?'需要額外權限':'需要你的允許'}</strong>{count>1&&<span className="v2-approval-count">另有 {count-1} 項待確認</span>}</div>
-  <p className="v2-approval-reason">{asString(payload.reason)||'Codex 要執行需要你明確批准的操作。'}</p>
-  {asString(payload.cwd)&&<small className="v2-approval-cwd">工作目錄：{asString(payload.cwd)}</small>}
-  {command&&<details className="v2-approval-details"><summary title={firstLine}>檢視終端指令：<code>{firstLine}</code></summary><pre>{command}</pre></details>}
+  <div className="v2-approval-dock-heading"><strong><ShieldCheck size={21} aria-hidden="true"/>{payload.method==='item/permissions/requestApproval'?'需要額外權限':'允許這項操作嗎？'}</strong>{count>1&&<span className="v2-approval-count">另有 {count-1} 項待確認</span>}</div>
+  <div className="v2-approval-body" role="region" aria-label="授權內容" tabIndex={0}>
+  <p className="v2-approval-reason">{asString(payload.reason)||'請確認以下操作及授權範圍。'}</p>
+  {asString(payload.cwd)&&<small className="v2-approval-cwd"><Folder size={14} aria-label="工作目錄"/>{asString(payload.cwd)}</small>}
+  {command&&<details className="v2-approval-details"><summary title={firstLine}><Terminal size={16} aria-label="終端指令"/><code>{firstLine}</code></summary><pre>{command}</pre></details>}
   {payload.permissions!=null&&<details className="v2-approval-details"><summary>檢視要求的權限範圍</summary><pre>{formatJSON(payload.permissions)}</pre></details>}
   {payload.networkApprovalContext!=null&&<details className="v2-approval-details"><summary>檢視網路存取目的地</summary><pre>{formatJSON(payload.networkApprovalContext)}</pre></details>}
   {payload.changes!=null&&<details className="v2-approval-details"><summary>檢查修改內容</summary><pre>{formatJSON(payload.changes)}</pre></details>}
+  </div>
   <div className="v2-approval-dock-actions">
    <button type="button" disabled={busy} onClick={()=>void respond('accept')}>允許這次</button>
-   <button type="button" disabled={busy} onClick={()=>void respond('acceptForSession')}>此對話允許</button>
+   <button type="button" disabled={busy} onClick={()=>void respond('acceptForSession')}>此對話皆允許</button>
    <button type="button" disabled={busy} className="danger" onClick={()=>void respond('decline')}>拒絕</button>
   </div>
   {busy&&<p className="v2-approval-submitting" role="status"><LoaderCircle size={14} className="spin"/>已提交決定，等候 Codex 確認…</p>}

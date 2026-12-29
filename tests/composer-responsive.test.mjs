@@ -32,5 +32,5 @@ test('send and stop are separate flow elements, never overlaid on sandbox',()=>{
 test('mobile controls use the same contained toolbar and preserve statusbar clearance',()=>{
  assert.match(css,/@media\s*\(max-width:767px\)/);
  assert.match(css,/\.composer-actions\s*\{[^}]*padding:6px 0 0!important/);
- assert.match(css,/\.app\{[^}]*padding-top:max\(66px,env\(safe-area-inset-top/);
+ assert.match(css,/\.app\{[^}]*padding-top:env\(safe-area-inset-top/);
 });
