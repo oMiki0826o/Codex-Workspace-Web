@@ -82,6 +82,10 @@ export function createStore(filename){
       if(!q('SELECT id FROM projects WHERE id=?',projectId))throw new Error('無效的專案');const id=randomUUID();const t=now();execute('INSERT INTO threads(id,project_id,codex_thread_id,title,created_at,updated_at) VALUES(?,?,?,?,?,?)',id,projectId,codexThreadId,title.slice(0,80)||'新的對話',t,t);return getThread(id);
     },
     getThread,
+    latestGoal(threadId){
+      const row=q("SELECT e.id,e.payload FROM events e JOIN jobs j ON j.id=e.job_id WHERE j.thread_id=? AND e.type='goal.updated' ORDER BY e.id DESC LIMIT 1",threadId);
+      return row?{id:row.id,payload:JSON.parse(row.payload)}:null;
+    },
     hasCustomTitle:id=>Boolean(q('SELECT 1 FROM thread_names WHERE id=?',id)),
     listThreads:(projectId)=>all('SELECT *,id IN (SELECT id FROM thread_names) AS named FROM threads WHERE project_id=? ORDER BY updated_at DESC',projectId).map(r=>({id:r.id,customTitle:Boolean(r.named),projectId:r.project_id,title:r.title,updatedAt:r.updated_at,codexThreadId:r.codex_thread_id,modelRoute:r.model_route})),
     setCodexThread:(id,codexId,modelRoute=null)=>execute('UPDATE threads SET codex_thread_id=?,model_route=COALESCE(?,model_route),updated_at=? WHERE id=?',codexId,modelRoute,now(),id),

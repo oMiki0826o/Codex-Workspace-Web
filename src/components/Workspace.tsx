@@ -5,6 +5,8 @@ import { Ellipsis, Pencil, Trash2, ChevronLeft, Check, Plus, FolderClosed, Panel
 import type {Project,ThreadSummary,Thread,Job,EventRecord,FileNode,NativeThread,CodexStatus} from './types';
 import {appendEvents,eventState,receiveBatch} from './streamEvents';
 import {useForeground} from './useForeground';
+import {uploadFiles} from './uploadFiles';
+import ComposerTools,{type Draft} from './ComposerTools';
 import ScrollJumps from './ScrollJumps';
 import {atChatBottom,pauseMomentum,scrollToLatest} from './chatScroll';
 import {conversationTimeline, jobsWithLiveStatus} from './conversationTimeline';
@@ -253,7 +255,7 @@ export default function Workspace(){
  const handleSwipeStart=(e:React.TouchEvent<HTMLElement>)=>{
   if(e.touches.length!==1 || window.innerWidth>767 || sidebarOpen || modal || rightOpen){gestureStart.current=null;return;}
   const target=e.target as Element;
-  const protectedTarget=Boolean(target.closest('button,a,input,textarea,select,pre,code,[contenteditable="true"],.composer-actions,.approval-card,.tool-output,.git-output'));
+  const protectedTarget=Boolean(target.closest('button,a,input,textarea,select,pre,code,[contenteditable="true"],.composer-actions,.composer-tools,.approval-card,.tool-output,.git-output'));
   const touch=e.touches[0];
   gestureStart.current={x:touch.clientX,y:touch.clientY,t:Date.now(),width:window.innerWidth,protectedTarget};
  };
@@ -508,6 +510,28 @@ export default function Workspace(){
  },[auth,sidebarOpen,notify]);
  const displayJobs=useMemo(()=>jobsWithLiveStatus(thread?.jobs??[],layout),[thread?.jobs,layout]);
  const activeJob=displayJobs.find(job=>job.status==='running'||job.status==='queued')||null;
+ const scope=thread?.id||project?.id||'';
+ const [pendingDraft,setDraft]=useState<Draft|null>(null);
+ const [progress,setProgress]=useState('');
+ const draft:Draft=pendingDraft?.scope===scope?pendingDraft:{scope,files:[],goal:false};
+ const goalState=useMemo(()=>{
+  for(const job of [...(thread?.jobs||[])].reverse()){
+   const rows=events[job.id]||[];
+   for(let i=rows.length-1;i>=0;i--){
+    if(rows[i].id<=(thread?.goal?.id??0))break;
+    if(rows[i].type==='goal.updated')return rows[i].payload;
+   }
+  }
+  return thread?.goal?.payload;
+ },[thread?.jobs,thread?.goal,events]);
+ function addFiles(incoming:File[]){
+  if(submitting)return;
+  const files=[...draft.files,...incoming];
+  if(files.length>4||files.some(f=>!f.size)||files.reduce((n,f)=>n+f.size,0)>100*1024*1024){
+   notify('最多 4 個非空附件，合計上限 100 MiB');return;
+  }
+  setDraft({...draft,files});
+ }
  const sidebarThreads=useMemo(()=>{
   const nativeById=new Map(nativeThreads.map(item=>[item.id,item]));const knownNativeIds=new Set<string>();
   const combined:SidebarItem[]=threads.map(item=>{if(item.codexThreadId)knownNativeIds.add(item.codexThreadId);const nativeItem=item.codexThreadId?nativeById.get(item.codexThreadId):null;return {key:`web-${item.id}`,threadId:item.id,codexThreadId:item.codexThreadId,title:nativeItem?.name||(item.customTitle?item.title:nativeItem?.title||item.title),updatedAt:nativeItem?.updatedAt||item.updatedAt};});
@@ -616,26 +640,40 @@ export default function Workspace(){
  async function login(e:React.FormEvent){e.preventDefault();setLoginBusy(true);try{await post('/api/auth',{password});setPassword('');setAuth('ready');}catch(e){notify(e instanceof Error?e.message:'登入失敗');}finally{setLoginBusy(false);}}
  async function newThread(){if(!project){await init();return;}try{const data=await post('/api/threads',{projectId:project.id});const t=data.thread as Thread;historyRequest.current?.abort();selection.current++;threadIdRef.current=null;setVisibleTurns(historyPage);setLoading(false);setThreads(x=>[{id:t.id,projectId:t.projectId,title:t.title,updatedAt:t.updatedAt,codexThreadId:null,modelRoute:null},...x]);setThread(t);setSyncFailed(false);setNative(null);setEvents(eventState());setHistoryTruncated(false);setSidebarOpen(false);setPrompt('');}catch(e){notify(String(e));}}
  async function selectNative(codexThreadId:string){if(!project)return;try{const data=await post('/api/threads',{projectId:project.id,codexThreadId});const current=data.thread as Thread;await loadThreads(project.id);await loadThread(current.id);setSidebarOpen(false);}catch(e){notify(e instanceof Error?e.message:'無法開啟原生對話');}}
- async function submit(){const content=prompt.trim();if(!project||!content||submitting||activeJob?.status==='queued')return;
+ async function submit(resume=false){
+ const content=prompt.trim()||(resume?'繼續目前的目標':draft.files.length?'請查看附件':'');
+ if(!project||!content||submitting||activeJob?.status==='queued')return;
+ if(draft.goal&&!resume&&(!prompt.trim()||content.length>4000)){notify('請輸入 1 至 4000 字元的目標');return;}
+ const selectionToken=selection.current;
  const field=document.activeElement;
  if(field instanceof HTMLTextAreaElement&&field.id==='prompt'&&
     (window.matchMedia('(pointer: coarse)').matches||document.documentElement.dataset.keyboardOpen==='true')){
   field.blur();
  }
  setSubmitting(true);try{
+ let current=thread;
+ if(!current){
+  const data=await post('/api/threads',{projectId:project.id});current=data.thread as Thread;
+  if(selection.current!==selectionToken)return;
+  setThread(current);setDraft({...draft,scope:current.id});
+ }
+ const attachments=await uploadFiles(current.id,draft.files,setProgress,notify);
+ const goal=resume?'resume':draft.goal?'start':'';
  if(activeJob){
-  await post(`/api/jobs/${activeJob.id}/steer`,{prompt:content});
+  await post(`/api/jobs/${activeJob.id}/steer`,{prompt:content,attachments});
+  setDraft(null);
   setPrompt(value=>value===prompt?'':value);
   notify('已追加指示',true);
   return;
  }
- let current=thread;if(!current){const data=await post('/api/threads',{projectId:project.id});current=data.thread as Thread;setThread(current);}
+
  const requestKey=globalThis.crypto?.randomUUID?.()||`webui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
- const data=await post(`/api/threads/${current!.id}/turns`,{prompt:content,sandbox,model,effort,requestKey});
+ const data=await post(`/api/threads/${current!.id}/turns`,{prompt:content,sandbox,model,effort,requestKey,attachments,goal});
+ setDraft(null);
  setPrompt(value=>value===prompt?'':value);const job=data.job as Job;
  setThread(s=>s&&s.id===current!.id?{...s,title:s.title==='新的對話'?content.slice(0,36):s.title,jobs:[...s.jobs,job]}:s);
  await loadThreads(project.id);
- }catch(e){notify(e instanceof Error?e.message:'發送失敗');}finally{setSubmitting(false);}}
+ }catch(e){notify(e instanceof Error?e.message:'發送失敗');}finally{setSubmitting(false);setProgress('');}}
  async function stop(){if(!activeJob)return;try{await post(`/api/jobs/${activeJob.id}/cancel`,{});}catch(e){notify(String(e));}}
  async function approve(jobId:string,requestId:string,decision:'accept'|'acceptForSession'|'decline'){try{await post(`/api/jobs/${jobId}/approval`,{requestId,decision});}catch(e){notify(e instanceof Error?e.message:'無法處理批准');throw e;}}
  function manage(item:SidebarItem,action:'actions'|'rename'|'delete'){
@@ -731,16 +769,19 @@ export default function Workspace(){
    {native?.usage&&<div className="token-usage">本對話累計 · 輸入 {native.usage.input_tokens||0} · 輸出 {native.usage.output_tokens||0} · 總計 {native.usage.total_tokens||0} tokens</div>}</>:<div className="empty-chat"><div className="empty-mark"><Bot size={32}/></div><h2>從一個指令開始</h2><p>Codex 將在 <strong>{project.name}</strong> 專案目錄中工作。</p><div className="example-prompts">{['檢查專案架構','執行測試','瞭解專案'].map(text=><button type="button" key={text} onClick={()=>insertPrompt(text)}>{text}</button>)}</div></div>}
    </div></div>
   <ApprovalDock jobs={thread?.jobs||[]} events={events} onApproval={approve}/>
-  <div className="composer-wrap"><form className="composer" onSubmit={e=>{e.preventDefault();void submit();}}>
+  <div className="composer-wrap">
+   <ComposerTools key={scope} draft={draft} change={setDraft} add={addFiles} busy={submitting||!project||activeJob?.status==='queued'} running={Boolean(activeJob)}
+    goal={goalState} pause={()=>void stop()} resume={()=>void submit(true)} progress={progress}/>
+   <form className="composer" onSubmit={e=>{e.preventDefault();void submit();}}>
    <label htmlFor="prompt" className="screen-reader-only">傳送訊息給 Codex</label>
-   <textarea id="prompt" onMouseDown={e=>{if(window.matchMedia('(pointer: coarse)').matches && document.activeElement!==e.currentTarget){e.currentTarget.focus({preventScroll:true});e.preventDefault();}}} placeholder={activeJob?.status==='running'?'追加指示至進行中的 Codex…':project?'傳訊息給 Codex':'請先連接工作區'} value={prompt} onChange={e=>setPrompt(e.target.value)} disabled={!project||activeJob?.status==='queued'} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();void submit();}}} rows={2}/>
+   <textarea id="prompt" onPaste={e=>{if(e.clipboardData.files.length){e.preventDefault();addFiles(Array.from(e.clipboardData.files));}}} onMouseDown={e=>{if(window.matchMedia('(pointer: coarse)').matches && document.activeElement!==e.currentTarget){e.currentTarget.focus({preventScroll:true});e.preventDefault();}}} placeholder={activeJob?.status==='running'?'追加指示至進行中的 Codex…':project?'傳訊息給 Codex':'請先連接工作區'} value={prompt} onChange={e=>setPrompt(e.target.value)} disabled={!project||activeJob?.status==='queued'} onKeyDown={e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing){e.preventDefault();void submit();}}} rows={2}/>
    <div className="composer-actions">
     {modelButton}
     <button type="button" className="composer-sandbox-trigger" aria-label={`選擇執行權限：${sandbox==='workspace-write'?'工作區寫入':'唯讀'}`} title={sandbox==='workspace-write'?'工作區寫入':'唯讀'} aria-haspopup="dialog" disabled={Boolean(activeJob)} onClick={()=>setModal('sandbox')}>
      <span className="permission-icon" aria-hidden="true">{sandbox==='workspace-write'?<ShieldCheck size={22}/>:<LockKeyhole size={20}/>}</span><span className="composer-sandbox-label">{sandbox==='workspace-write'?'工作區寫入':'唯讀'}</span><ChevronDown size={13}/>
     </button>
     {activeJob&&<button type="button" className="v2-stop-btn" onClick={()=>void stop()} title="停止目前回合" aria-label="停止目前回合"><Square size={15} fill="currentColor"/></button>}
-    <button type="submit" className="send-btn" disabled={!prompt.trim()||!project||submitting||activeJob?.status==='queued'} title={activeJob?'追加指示':'傳送'} aria-label={activeJob?'追加指示':'傳送'}>{submitting?<LoaderCircle size={17} className="spin"/>:<ArrowUp size={23} strokeWidth={2.4}/>}</button>
+    <button type="submit" className="send-btn" disabled={(!prompt.trim()&&!draft.files.length)||!project||submitting||activeJob?.status==='queued'} title={activeJob?'追加指示':'傳送'} aria-label={activeJob?'追加指示':'傳送'}>{submitting?<LoaderCircle size={17} className="spin"/>:<ArrowUp size={23} strokeWidth={2.4}/>}</button>
    </div>
    </form><div className="footer-note">{loading?'正在載入對話…':activeJob?'工作正在 Ubuntu 持續執行；離開網頁不會停止它。':'本機 Codex App Server · 固定工作區'}</div></div>
  </main>

@@ -785,3 +785,16 @@ html[data-keyboard-open="true"] .v2-approval-dock-card { max-height:min(235px,45
   cursor:pointer;
 }
 .chat-content > .history-more:disabled { opacity:.5; }
+
+.composer-tools { position:relative; max-width:790px; width:100%; min-width:0; margin:0 auto 4px; color:#bcbcbc; font-size:13px; }
+.composer-tools :is(.tool-line,.attachment-list,.attachment-list>div,button,label) { display:flex; align-items:center; gap:6px; min-width:0; }
+.composer-tools button,.attachment-menu label { padding:0 10px; min-height:38px; flex:none; background:transparent; border:0; border-radius:20px; font:inherit; color:inherit; cursor:pointer; }
+.composer-tools button:is(:hover,[aria-expanded=true]),.attachment-menu label:is(:hover,:focus-within) { background:#333; color:white; }
+.composer-tools button[aria-pressed=true] { background:#164739; color:#acffdf; }
+.composer-tools span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.attachment-list { overflow-x:auto; padding-block:4px; }
+.attachment-list>div { flex:none; max-width:92%; background:#292929; padding:5px 4px 5px 10px; border-radius:14px; }
+.attachment-list :is(img,video) { height:72px; max-width:52%; object-fit:contain; border-radius:9px; }
+.attachment-menu { position:absolute; bottom:100%; left:0; background:#242424; padding:6px; border-radius:16px; box-shadow:0 4px 20px #0006; z-index:5; max-height:35dvh; overflow:auto; }
+.attachment-menu label { position:relative; min-height:44px; }
+.attachment-menu input { position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:pointer; }

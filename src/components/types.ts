@@ -1,7 +1,7 @@
 export type Project={id:string;name:string;path:string;createdAt:string};
 export type ThreadSummary={customTitle?:boolean;id:string;projectId:string;title:string;updatedAt:string;codexThreadId:string|null;modelRoute?:string|null};
 export type Job={id:string;turnId?:string|null;threadId:string;prompt:string;status:string;exitCode:number|null;createdAt:string;startedAt:string|null;finishedAt:string|null};
-export type Thread=ThreadSummary&{jobs:Job[]};
+export type Thread=ThreadSummary&{jobs:Job[];goal?:{id:number;payload:Record<string,unknown>}|null};
 export type EventRecord={id:number;jobId:string;type:string;payload:Record<string,unknown>};
 export type FileNode={name:string;type:'file'|'directory';children?:FileNode[]};
 export type NativeItem={id:string;turnId?:string;role:'user'|'assistant'|'tool';text:string;createdAt:string|null;type?:string};

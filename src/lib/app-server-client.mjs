@@ -1,7 +1,13 @@
+import {turnInput} from './attachments.mjs';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { StringDecoder } from 'node:string_decoder';
 import { registerOwnedProcess, closeOwnedProcess } from './process-registry.mjs';
+
+// The native protocol expects a span list, even for plain text.
+function wireInput(input){
+ return input.map(part=>part.type==='text'?{text_elements:[],...part}:part);
+}
 
 export class AppServerClient extends EventEmitter {
  #bin; #child=null; #nextId=1; #pending=new Map(); #decoder=new StringDecoder('utf8'); #buffer=''; #connecting=null;#ownedPid=null;
@@ -46,7 +52,7 @@ export class AppServerClient extends EventEmitter {
  async readRateLimits(){return this.request('account/rateLimits/read',{});}
  async resumeThread(threadId,{cwd,sandbox}={}){return this.request('thread/resume',{threadId,...(cwd?{cwd}:{}),...(sandbox?{sandbox}:{})});}
  async unsubscribeThread(threadId){return this.request('thread/unsubscribe',{threadId});}
- async startTurn({threadId,prompt,model='',effort='',sandbox='workspace-write'}){return this.request('turn/start',{threadId,input:[{type:'text',text:prompt}],model:model||null,effort:effort||null,sandboxPolicy:{type:sandbox==='read-only'?'readOnly':'workspaceWrite',...(sandbox==='read-only'?{}:{writableRoots:[],networkAccess:false,excludeTmpdirEnvVar:false,excludeSlashTmp:false})}});}
+ async startTurn({threadId,prompt,uploads=undefined,model='',effort='',sandbox='workspace-write'}){return this.request('turn/start',{threadId,input:wireInput(turnInput(prompt,uploads)),model:model||null,effort:effort||null,sandboxPolicy:{type:sandbox==='read-only'?'readOnly':'workspaceWrite',...(sandbox==='read-only'?{}:{writableRoots:[],networkAccess:false,excludeTmpdirEnvVar:false,excludeSlashTmp:false})}});}
  async interruptTurn(threadId,turnId){return this.request('turn/interrupt',{threadId,turnId});}
  async listThreads(params={}){return this.request('thread/list',params);}
  async setThreadName(threadId,name){return this.request('thread/name/set',{threadId,name});}
@@ -56,7 +62,7 @@ export class AppServerClient extends EventEmitter {
  async listSkills(cwds=[]){return this.request('skills/list',{cwds,forceReload:false});}
  /** @param {string|null} cursor */
  async listMcpServers(cursor=null){return this.request('mcpServerStatus/list',{detail:'toolsAndAuthOnly',limit:100,...(cursor?{cursor}:{})});}
- async steerTurn(threadId,expectedTurnId,input){return this.request('turn/steer',{threadId,expectedTurnId,input});}
+ async steerTurn(threadId,expectedTurnId,input){return this.request('turn/steer',{threadId,expectedTurnId,input:wireInput(input)});}
  async archiveThread(threadId){return this.request('thread/archive',{threadId});}
  async respond(id,result){
   if(!this.connected)throw new Error('Codex App Server 未連接');

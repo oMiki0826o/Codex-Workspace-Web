@@ -1,3 +1,4 @@
+import {discardUploads} from '@/lib/attachments.mjs';
 import { getStore } from '@/lib/store.mjs';
 import { guard,bodyJson,error } from '@/lib/http.mjs';
 import { resolveAllowedWorkspace } from '@/lib/paths.mjs';
@@ -14,6 +15,7 @@ export async function GET(req:Request,{params}:Context){
  const store=getStore();
  const thread=store.getThread(id);
  if(thread?.codexThreadId&&new URL(req.url).searchParams.has('turns')){
+  Object.assign(thread,{goal:store.latestGoal(id)});
   const ids=store.turnIds(id);
   for(const job of thread.jobs)Object.assign(job,{turnId:ids[job.id]});
  }
@@ -59,6 +61,7 @@ export async function DELETE(req:Request,{params}:Context){
    store.deleteThread(id,prepareRemoval(session,workspace));
    sync.forget(session.id);
   }else store.deleteThread(id);
+  await discardUploads(id).catch(()=>console.warn("附件清理失敗",id));
   return Response.json({ok:true});
  }catch(e){
   return error(e instanceof Error&&e.message==='busy'?'對話正在執行或排隊，請稍後再試':'無法完成刪除，請重新整理並檢查原生紀錄',409);

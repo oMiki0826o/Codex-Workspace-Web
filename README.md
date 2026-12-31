@@ -191,3 +191,11 @@ Next.js listens on `0.0.0.0:3000`. Expose it only through a private VPN or trust
 ### License
 
 This project is licensed under the MIT License. See [LICENSE](./LICENSE).
+
+### 附件和目標模式
+
+在輸入框上方按「＋」拍照、錄影、選相簿或檔案，也能直接貼上圖片。一次最多 4 個檔案，共 100 MiB。每個伺服器程序最多同時處理 4 筆上傳，開始寫入前會檢查是否仍能保留 1 GiB 可用空間。瀏覽器會嘗試從影片的 10%、50%、90% 處擷取畫面。無法解碼時只上傳原檔。PNG、JPEG、WebP、GIF 和取樣畫面會作為圖片輸入，其餘檔案需由 Codex 在目前沙箱可讀範圍內開啟。影片取樣不包含聲音。
+
+附件存放於 `CODEX_WEB_DATA_DIR/attachments` 下的對話子目錄，刪除對話時一併清理。傳送失敗後已完成上傳的檔案也會保留至刪除對話。此 WebUI 沿用本機免登入模式，只適合受信任的存取環境。來源檢查不提供使用者身分驗證。
+
+按「目標模式」並輸入最多 4000 個字元，送出後可查看狀態和已用 token。執行會消耗帳號額度，關閉頁面不會停止。按「暫停目標」中斷目前回合，再按「繼續目標」恢復。需使用支援 thread/goal 的 Codex App Server。若完成回合後 30 秒仍未收到原生續跑事件，Web 會查詢狀態並嘗試暫停仍在執行的目標。
